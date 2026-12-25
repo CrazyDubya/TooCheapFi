@@ -125,7 +125,7 @@ class TooCheapFiApp: NSObject, NSApplicationDelegate {
     }
 
     @objc func runSpeedTest() {
-        networkMonitor?.runSpeedTest { [weak self] result in
+        networkMonitor?.runSpeedTest { result in
             // Menu will be updated automatically via onStatusChange
             logInfo("Speed test completed: \(result.downloadSpeedDescription)")
         }

@@ -150,11 +150,11 @@ public struct ConnectivityChecker {
         }
 
         // Redirect = captive portal
-        if statusCode == 302 || statusCode == 303 {
+        if (300..<400).contains(statusCode) {
             return HTTPResult(
                 httpWorking: false,
                 captivePortalDetected: true,
-                captivePortalURL: result.redirectURL
+                captivePortalURL: result.redirectURL ?? captivePortalURL
             )
         }
 
@@ -164,8 +164,13 @@ public struct ConnectivityChecker {
                body.contains("<TITLE>Success</TITLE>") || body.contains("Success") {
                 return HTTPResult(httpWorking: true, captivePortalDetected: false, captivePortalURL: nil)
             } else {
-                // Got 200 but wrong content = captive portal
-                return HTTPResult(httpWorking: false, captivePortalDetected: true, captivePortalURL: nil)
+                // Got 200 but wrong content = captive portal. It replaced the page we asked for,
+                // so opening that same page in a browser shows the login.
+                return HTTPResult(
+                    httpWorking: false,
+                    captivePortalDetected: true,
+                    captivePortalURL: captivePortalURL
+                )
             }
         }
 

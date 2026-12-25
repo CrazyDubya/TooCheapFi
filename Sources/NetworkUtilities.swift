@@ -154,7 +154,7 @@ public enum NetworkUtilities {
         }
     }
 
-    /// Performs an HTTP GET request
+    /// Performs an HTTP GET request without following redirects, so that the caller can see them
     /// - Parameters:
     ///   - urlString: URL to fetch
     ///   - timeout: Maximum time to wait
@@ -174,7 +174,7 @@ public enum NetworkUtilities {
         config.httpShouldSetCookies = false
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
 
-        let session = URLSession(configuration: config)
+        let session = URLSession(configuration: config, delegate: RedirectBlocker(), delegateQueue: nil)
 
         session.dataTask(with: request) { data, response, error in
             defer { semaphore.signal() }
@@ -185,7 +185,9 @@ public enum NetworkUtilities {
             }
 
             let body = data.flatMap { String(data: $0, encoding: .utf8) }
+            // The location may be relative to the requested URL
             let redirectURL = httpResponse.value(forHTTPHeaderField: "Location")
+                .flatMap { URL(string: $0, relativeTo: url)?.absoluteString }
 
             result = HTTPResult(
                 success: true,
@@ -199,5 +201,18 @@ public enum NetworkUtilities {
         session.invalidateAndCancel()
 
         return result
+    }
+}
+
+/// Makes a redirect the final response of a request, instead of following it
+private final class RedirectBlocker: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
     }
 }

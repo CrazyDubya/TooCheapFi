@@ -114,10 +114,11 @@ final class ConnectivityCheckerTests: XCTestCase {
         let result = checkHTTP(code: 200, body: "<title>Please log in</title>")
         XCTAssertFalse(result.httpWorking)
         XCTAssertTrue(result.captivePortalDetected)
+        XCTAssertEqual(result.captivePortalURL, AppConstants.captivePortalURL)
     }
 
     func testHTTP_RedirectIsCaptivePortal() {
-        for code in [302, 303] {
+        for code in [301, 302, 303, 307, 308] {
             let result = checkHTTP(code: code, redirect: "http://login.example")
             XCTAssertTrue(result.captivePortalDetected)
             XCTAssertEqual(result.captivePortalURL, "http://login.example")

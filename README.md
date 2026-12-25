@@ -295,6 +295,7 @@ TooCheapFi/
 │   ├── ConnectivityCheckerTests.swift
 │   ├── ChannelAnalyzerTests.swift
 │   ├── NetworkMonitorTests.swift
+│   ├── NetworkUtilitiesTests.swift
 │   ├── NotificationPolicyTests.swift
 │   ├── TestSupport.swift         # Mocks and sample data
 │   ├── UtilitiesTests.swift      # Shared utilities tests (v1.3)
@@ -338,6 +339,7 @@ TooCheapFi/
 - **Fixed**: History text could be corrupted, as SQLite read strings after they were freed
 - **Fixed**: Shell script hooks were never run, and `on-outage-end` did not receive the layer
 - **Fixed**: A `config.json` with missing settings was discarded and overwritten with defaults
+- **Fixed**: Login pages of public networks are found from the app bundle, and open from the notification
 - **Fixed**: Crash when run outside an app bundle
 - **Settings**: `notifyOnOutage`, `notifyOnRestore`, `notifyOnSignalDrop`, `outageThresholdSeconds`,
   `showLatencyInMenuBar`, `compactMode`, `rssiExcellent`, `rssiGood` and `speedSlow` now take effect

@@ -94,6 +94,13 @@ jobs:
             exit 1
           fi
 
+      - name: Check App Bundle
+        run: |
+          make app
+          plutil -lint TooCheapFi.app/Contents/Info.plist
+          # The captive portal check needs plain HTTP, which macOS blocks in app bundles by default
+          grep -q '<key>captive.apple.com</key>' TooCheapFi.app/Contents/Info.plist
+
       - name: Check Version Flag
         run: .build/release/TooCheapFi --version
 
@@ -156,6 +163,7 @@ jobs:
             <key>CFBundleVersion</key><string>${{ github.ref_name }}</string>
             <key>LSMinimumSystemVersion</key><string>12.0</string>
             <key>LSUIElement</key><true/>
+            <key>NSAppTransportSecurity</key><dict><key>NSExceptionDomains</key><dict><key>captive.apple.com</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
             <key>NSHighResolutionCapable</key><true/>
             <key>NSPrincipalClass</key><string>NSApplication</string>
           </dict>
