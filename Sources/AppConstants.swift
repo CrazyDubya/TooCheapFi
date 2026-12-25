@@ -22,7 +22,8 @@ public enum AppConstants {
     public static let captivePortalURL = "http://captive.apple.com/hotspot-detect.html"
 
     /// Expected response from captive portal check
-    public static let captivePortalExpectedResponse = "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"
+    public static let captivePortalExpectedResponse =
+        "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>"
 
     /// Base URL for speed test
     public static let speedTestBaseURL = "https://speed.cloudflare.com/__down?bytes="

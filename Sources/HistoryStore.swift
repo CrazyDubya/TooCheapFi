@@ -1,165 +1,72 @@
 import Foundation
 import SQLite3
 
+/// Tells SQLite to copy bound strings. Swift only keeps a bridged string alive for the duration
+/// of the bind call, so without this SQLite would read freed memory when the statement runs.
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+/// Records connectivity history in SQLite.
+/// Once initialized, the connection is only ever used on `dbQueue`.
 public class HistoryStore {
     public static let shared = HistoryStore()
 
     private var db: OpaquePointer?
-    private let dbPath: String
-    private var currentOutageId: Int64?
-    private var outageStartTime: Date?
+    private let preferences: () -> Preferences
+    private let hooks: EventHookManager
+    private var currentOutage: (id: Int64, layer: String, start: Date)?
     private let dbQueue = DispatchQueue(label: "com.toocheapfi.database", qos: .utility)
 
-    public init() {
-        dbPath = Preferences.historyPath.path
+    public convenience init() {
+        self.init(path: Preferences.historyPath.path)
+    }
 
-        dbQueue.sync {
-            guard sqlite3_open(self.dbPath, &self.db) == SQLITE_OK else {
-                logError("Failed to open database at \(self.dbPath)")
-                return
-            }
+    init(
+        path: String,
+        preferences: @escaping () -> Preferences = { Preferences.shared },
+        hooks: EventHookManager = .shared
+    ) {
+        self.preferences = preferences
+        self.hooks = hooks
+
+        guard sqlite3_open(path, &db) == SQLITE_OK else {
+            logError("Failed to open database at \(path): \(sqliteErrorMessage())")
+            return
         }
-
         createTables()
         cleanupOldRecords()
     }
 
     deinit {
-        dbQueue.sync {
-            if db != nil {
-                sqlite3_close(db)
-            }
-        }
-    }
-
-    // MARK: - Schema
-
-    private func createTables() {
-        let createEventsSQL = """
-        CREATE TABLE IF NOT EXISTS events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-            interface_type TEXT,
-            wifi_connected INTEGER,
-            gateway_reachable INTEGER,
-            internet_reachable INTEGER,
-            dns_working INTEGER,
-            http_working INTEGER,
-            captive_portal INTEGER,
-            rssi INTEGER,
-            snr INTEGER,
-            latency_ms REAL,
-            quality_score INTEGER,
-            error_layer TEXT
-        );
-        """
-
-        let createOutagesSQL = """
-        CREATE TABLE IF NOT EXISTS outages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            start_time TEXT NOT NULL,
-            end_time TEXT,
-            duration_seconds INTEGER,
-            affected_layer TEXT,
-            cause TEXT,
-            resolved INTEGER DEFAULT 0
-        );
-        """
-
-        let createSpeedTestsSQL = """
-        CREATE TABLE IF NOT EXISTS speed_tests (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-            download_speed REAL,
-            upload_speed REAL,
-            server TEXT
-        );
-        """
-
-        let createIndexSQL = """
-        CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_outages_start ON outages(start_time);
-        """
-
-        executeSQL(createEventsSQL)
-        executeSQL(createOutagesSQL)
-        executeSQL(createSpeedTestsSQL)
-        executeSQL(createIndexSQL)
-    }
-
-    private func executeSQL(_ sql: String) {
-        var errMsg: UnsafeMutablePointer<CChar>?
-        if sqlite3_exec(db, sql, nil, nil, &errMsg) != SQLITE_OK {
-            if let errMsg = errMsg {
-                logError("SQL Error: \(String(cString: errMsg))")
-                sqlite3_free(errMsg)
-            }
-        }
-    }
-
-    /// Returns detailed SQLite error message
-    private func sqliteErrorMessage() -> String {
-        if let db = db {
-            return String(cString: sqlite3_errmsg(db))
-        }
-        return "Database not open"
+        // No other references remain, so nothing can be using the connection
+        sqlite3_close(db)
     }
 
     // MARK: - Record Events
 
     public func recordStatus(_ status: NetworkStatus) {
-        guard Preferences.shared.historyEnabled else { return }
-
-        let errorLayer = determineErrorLayer(status)
+        guard preferences().historyEnabled else { return }
 
         dbQueue.async { [weak self] in
             guard let self = self else { return }
-
-            let sql = """
-            INSERT INTO events (
-                interface_type, wifi_connected, gateway_reachable, internet_reachable,
-                dns_working, http_working, captive_portal, rssi, snr, latency_ms,
-                quality_score, error_layer
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """
-
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(self.db, sql, -1, &stmt, nil) == SQLITE_OK else {
-                logError("Failed to prepare recordStatus: \(self.sqliteErrorMessage())")
-                return
-            }
-            defer { sqlite3_finalize(stmt) }
-
-            var bindResult = SQLITE_OK
-            bindResult = sqlite3_bind_text(stmt, 1, status.interfaceType.rawValue, -1, nil)
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 2, status.wifiConnected ? 1 : 0) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 3, status.gatewayReachable ? 1 : 0) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 4, status.internetReachable ? 1 : 0) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 5, status.dnsWorking ? 1 : 0) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 6, status.httpWorking ? 1 : 0) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 7, status.captivePortalDetected ? 1 : 0) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 8, Int32(status.wifiInfo?.rssi ?? 0)) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 9, Int32(status.wifiInfo?.snr ?? 0)) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_double(stmt, 10, status.internetLatency ?? 0) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_int(stmt, 11, Int32(status.qualityScore)) : bindResult
-            bindResult = bindResult == SQLITE_OK ? sqlite3_bind_text(stmt, 12, errorLayer, -1, nil) : bindResult
-
-            if bindResult != SQLITE_OK {
-                logError("Failed to bind parameters for recordStatus: \(bindResult)")
-                return
-            }
-
-            let stepResult = sqlite3_step(stmt)
-            if stepResult != SQLITE_DONE {
-                logError("Failed to execute recordStatus: \(stepResult)")
-            }
-
-            // Track outages
-            self.handleOutageTracking(status, errorLayer: errorLayer)
+            let errorLayer = HistoryStore.errorLayer(for: status)
+            self.insertEvent(status, errorLayer: errorLayer)
+            self.trackOutage(status, errorLayer: errorLayer)
         }
     }
 
-    private func determineErrorLayer(_ status: NetworkStatus) -> String? {
+    public func recordSpeedTest(_ result: SpeedTestResult) {
+        guard preferences().historyEnabled else { return }
+
+        dbQueue.async { [weak self] in
+            self?.execute(
+                "INSERT INTO speed_tests (download_speed, upload_speed, server) VALUES (?, ?, ?);",
+                [.double(result.downloadSpeed ?? 0), .double(result.uploadSpeed ?? 0), .text(result.testServer)]
+            )
+        }
+    }
+
+    /// The lowest network layer that is failing, or nil if everything works
+    static func errorLayer(for status: NetworkStatus) -> String? {
         if status.interfaceType == .none { return "interface" }
         if !status.gatewayReachable { return "gateway" }
         if !status.internetReachable { return "internet" }
@@ -167,107 +74,6 @@ public class HistoryStore {
         if !status.dnsWorking { return "dns" }
         if !status.httpWorking { return "http" }
         return nil
-    }
-
-    private func handleOutageTracking(_ status: NetworkStatus, errorLayer: String?) {
-        let isDown = errorLayer != nil
-
-        if isDown && currentOutageId == nil {
-            // Start new outage
-            let startTime = Date()
-            outageStartTime = startTime
-            let layer = errorLayer ?? "unknown"
-            currentOutageId = startOutage(layer: layer, cause: status.issues.first?.description)
-
-            // Fire event hook
-            EventHookManager.shared.notifyOutageStarted(layer: layer, time: startTime)
-        } else if !isDown, let outageId = currentOutageId {
-            // End outage
-            let duration = Date().timeIntervalSince(outageStartTime ?? Date())
-            endOutage(id: outageId)
-
-            // Fire event hook
-            EventHookManager.shared.notifyOutageEnded(layer: "recovered", duration: duration)
-
-            currentOutageId = nil
-            outageStartTime = nil
-        }
-    }
-
-    private func startOutage(layer: String, cause: String?) -> Int64 {
-        let sql = """
-        INSERT INTO outages (start_time, affected_layer, cause)
-        VALUES (datetime('now', 'localtime'), ?, ?);
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare startOutage: \(sqliteErrorMessage())")
-            return -1
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_text(stmt, 1, layer, -1, nil)
-        sqlite3_bind_text(stmt, 2, cause, -1, nil)
-
-        let stepResult = sqlite3_step(stmt)
-        if stepResult != SQLITE_DONE {
-            logError("Failed to execute startOutage: \(sqliteErrorMessage())")
-            return -1
-        }
-
-        return sqlite3_last_insert_rowid(db)
-    }
-
-    private func endOutage(id: Int64) {
-        let sql = """
-        UPDATE outages SET
-            end_time = datetime('now', 'localtime'),
-            duration_seconds = CAST((julianday(datetime('now', 'localtime')) - julianday(start_time)) * 86400 AS INTEGER),
-            resolved = 1
-        WHERE id = ?;
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare endOutage: \(sqliteErrorMessage())")
-            return
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_int64(stmt, 1, id)
-
-        let stepResult = sqlite3_step(stmt)
-        if stepResult != SQLITE_DONE {
-            logError("Failed to execute endOutage: \(sqliteErrorMessage())")
-        }
-    }
-
-    // MARK: - Record Speed Test
-
-    public func recordSpeedTest(_ result: SpeedTestResult) {
-        guard Preferences.shared.historyEnabled else { return }
-
-        let sql = """
-        INSERT INTO speed_tests (download_speed, upload_speed, server)
-        VALUES (?, ?, ?);
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare recordSpeedTest: \(sqliteErrorMessage())")
-            return
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_double(stmt, 1, result.downloadSpeed ?? 0)
-        sqlite3_bind_double(stmt, 2, result.uploadSpeed ?? 0)
-        sqlite3_bind_text(stmt, 3, result.testServer, -1, nil)
-
-        let stepResult = sqlite3_step(stmt)
-        if stepResult != SQLITE_DONE {
-            logError("Failed to execute recordSpeedTest: \(sqliteErrorMessage())")
-        }
     }
 
     // MARK: - Query History
@@ -301,67 +107,20 @@ public class HistoryStore {
     }
 
     public func getRecentOutages(limit: Int = 10) -> [OutageRecord] {
-        let sql = """
-        SELECT id, start_time, end_time, duration_seconds, affected_layer, cause, resolved
-        FROM outages
-        ORDER BY start_time DESC
-        LIMIT ?;
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare getRecentOutages: \(sqliteErrorMessage())")
-            return []
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        sqlite3_bind_int(stmt, 1, Int32(limit))
-
-        var outages: [OutageRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let outage = OutageRecord(
-                id: sqlite3_column_int64(stmt, 0),
-                startTime: String(cString: sqlite3_column_text(stmt, 1)),
-                endTime: sqlite3_column_text(stmt, 2).map { String(cString: $0) },
-                durationSeconds: sqlite3_column_type(stmt, 3) != SQLITE_NULL ? Int(sqlite3_column_int(stmt, 3)) : nil,
-                affectedLayer: String(cString: sqlite3_column_text(stmt, 4)),
-                cause: sqlite3_column_text(stmt, 5).map { String(cString: $0) },
-                resolved: sqlite3_column_int(stmt, 6) == 1
-            )
-            outages.append(outage)
-        }
-
-        return outages
+        outages(limit: limit)
     }
 
     public func getUptimePercentage(hours: Int = 24) -> Double {
         let sql = """
-        SELECT
-            COUNT(*) as total,
-            SUM(CASE WHEN error_layer IS NULL THEN 1 ELSE 0 END) as up
+        SELECT COUNT(*), COALESCE(SUM(error_layer IS NULL), 0)
         FROM events
         WHERE timestamp > datetime('now', ? || ' hours', 'localtime');
         """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare getUptimePercentage: \(sqliteErrorMessage())")
-            return 100
+        let counts = dbQueue.sync {
+            query(sql, [.text("-\(hours)")]) { (total: $0.int(0), up: $0.int(1)) }.first
         }
-        defer { sqlite3_finalize(stmt) }
-
-        let hoursParam = "-\(hours)"
-        sqlite3_bind_text(stmt, 1, hoursParam, -1, nil)
-
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            let total = sqlite3_column_int(stmt, 0)
-            let up = sqlite3_column_int(stmt, 1)
-            if total > 0 {
-                return Double(up) / Double(total) * 100
-            }
-        }
-
-        return 100
+        guard let counts = counts, counts.total > 0 else { return 100 }
+        return Double(counts.up) / Double(counts.total) * 100
     }
 
     public func getTotalOutageTime(hours: Int = 24) -> Int {
@@ -371,167 +130,270 @@ public class HistoryStore {
         WHERE start_time > datetime('now', ? || ' hours', 'localtime')
         AND resolved = 1;
         """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare getTotalOutageTime: \(sqliteErrorMessage())")
-            return 0
+        return dbQueue.sync {
+            query(sql, [.text("-\(hours)")]) { $0.int(0) }.first ?? 0
         }
-        defer { sqlite3_finalize(stmt) }
-
-        let hoursParam = "-\(hours)"
-        sqlite3_bind_text(stmt, 1, hoursParam, -1, nil)
-
-        if sqlite3_step(stmt) == SQLITE_ROW {
-            return Int(sqlite3_column_int(stmt, 0))
-        }
-
-        return 0
     }
 
     // MARK: - Export
 
+    private static let eventsCSVHeader =
+        "Timestamp,Interface,Gateway,Internet,DNS,HTTP,RSSI,SNR,Latency,Quality,Error\n"
+
     /// Streams CSV export directly to file (memory efficient for large datasets)
     public func streamExportToCSV(to url: URL) throws {
-        // Create or truncate file
-        FileManager.default.createFile(atPath: url.path, contents: nil)
+        try Data(HistoryStore.eventsCSVHeader.utf8).write(to: url)
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
+        handle.seekToEndOfFile()
 
-        // Write header
-        let header = "Timestamp,Interface,Gateway,Internet,DNS,HTTP,RSSI,SNR,Latency,Quality,Error\n"
-        handle.write(header.data(using: .utf8)!)
-
-        let sql = """
-        SELECT timestamp, interface_type, gateway_reachable, internet_reachable,
-               dns_working, http_working, rssi, snr, latency_ms, quality_score, error_layer
-        FROM events
-        ORDER BY timestamp DESC;
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+        let rowCount = dbQueue.sync {
+            forEachEventCSVRow { handle.write(Data($0.utf8)) }
+        }
+        guard let rowCount = rowCount else {
             throw NSError(domain: "HistoryStore", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Failed to prepare query: \(sqliteErrorMessage())"
+                NSLocalizedDescriptionKey: "Failed to read history from the database"
             ])
         }
-        defer { sqlite3_finalize(stmt) }
-
-        var rowCount = 0
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let timestamp = String(cString: sqlite3_column_text(stmt, 0))
-            let interface = String(cString: sqlite3_column_text(stmt, 1))
-            let gateway = sqlite3_column_int(stmt, 2)
-            let internet = sqlite3_column_int(stmt, 3)
-            let dns = sqlite3_column_int(stmt, 4)
-            let http = sqlite3_column_int(stmt, 5)
-            let rssi = sqlite3_column_int(stmt, 6)
-            let snr = sqlite3_column_int(stmt, 7)
-            let latency = sqlite3_column_double(stmt, 8)
-            let quality = sqlite3_column_int(stmt, 9)
-            let error = sqlite3_column_text(stmt, 10).map { String(cString: $0) } ?? ""
-
-            let row = "\(timestamp),\(interface),\(gateway),\(internet),\(dns),\(http),\(rssi),\(snr),\(latency),\(quality),\(error)\n"
-            handle.write(row.data(using: .utf8)!)
-            rowCount += 1
-        }
-
         logInfo("Exported \(rowCount) rows to \(url.path)")
     }
 
     public func exportToCSV() -> String {
-        var csv = "Timestamp,Interface,Gateway,Internet,DNS,HTTP,RSSI,SNR,Latency,Quality,Error\n"
-
-        let sql = """
-        SELECT timestamp, interface_type, gateway_reachable, internet_reachable,
-               dns_working, http_working, rssi, snr, latency_ms, quality_score, error_layer
-        FROM events
-        ORDER BY timestamp DESC
-        LIMIT 1000;
-        """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare exportToCSV: \(sqliteErrorMessage())")
-            return csv
+        var csv = HistoryStore.eventsCSVHeader
+        _ = dbQueue.sync {
+            forEachEventCSVRow(limit: 1000) { csv += $0 }
         }
-        defer { sqlite3_finalize(stmt) }
-
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let timestamp = String(cString: sqlite3_column_text(stmt, 0))
-            let interface = String(cString: sqlite3_column_text(stmt, 1))
-            let gateway = sqlite3_column_int(stmt, 2)
-            let internet = sqlite3_column_int(stmt, 3)
-            let dns = sqlite3_column_int(stmt, 4)
-            let http = sqlite3_column_int(stmt, 5)
-            let rssi = sqlite3_column_int(stmt, 6)
-            let snr = sqlite3_column_int(stmt, 7)
-            let latency = sqlite3_column_double(stmt, 8)
-            let quality = sqlite3_column_int(stmt, 9)
-            let error = sqlite3_column_text(stmt, 10).map { String(cString: $0) } ?? ""
-
-            csv += "\(timestamp),\(interface),\(gateway),\(internet),\(dns),\(http),\(rssi),\(snr),\(latency),\(quality),\(error)\n"
-        }
-
         return csv
     }
 
     public func exportOutagesToCSV() -> String {
-        var csv = "Start Time,End Time,Duration (s),Affected Layer,Cause,Resolved\n"
+        let header = "Start Time,End Time,Duration (s),Affected Layer,Cause,Resolved\n"
+        return outages(limit: nil).reduce(into: header) { csv, row in
+            let end = row.endTime ?? "ongoing"
+            let duration = row.durationSeconds.map(String.init) ?? "ongoing"
+            let cause = (row.cause ?? "").replacingOccurrences(of: "\"", with: "\"\"")
+            let resolved = row.resolved ? "yes" : "no"
+            csv += "\"\(row.startTime)\",\"\(end)\",\(duration),\(row.affectedLayer),\"\(cause)\",\(resolved)\n"
+        }
+    }
+}
 
+// MARK: - Events and Outages
+
+private extension HistoryStore {
+    func insertEvent(_ status: NetworkStatus, errorLayer: String?) {
         let sql = """
-        SELECT start_time, end_time, duration_seconds, affected_layer, cause, resolved
-        FROM outages
-        ORDER BY start_time DESC;
+        INSERT INTO events (
+            interface_type, wifi_connected, gateway_reachable, internet_reachable,
+            dns_working, http_working, captive_portal, rssi, snr, latency_ms,
+            quality_score, error_layer
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare exportOutagesToCSV: \(sqliteErrorMessage())")
-            return csv
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            let start = String(cString: sqlite3_column_text(stmt, 0))
-            let end = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "ongoing"
-            let duration = sqlite3_column_type(stmt, 2) != SQLITE_NULL ? "\(sqlite3_column_int(stmt, 2))" : "ongoing"
-            let layer = String(cString: sqlite3_column_text(stmt, 3))
-            let cause = sqlite3_column_text(stmt, 4).map { String(cString: $0) } ?? ""
-            let resolved = sqlite3_column_int(stmt, 5) == 1 ? "yes" : "no"
-
-            csv += "\"\(start)\",\"\(end)\",\(duration),\(layer),\"\(cause)\",\(resolved)\n"
-        }
-
-        return csv
+        execute(sql, [
+            .text(status.interfaceType.rawValue),
+            .bool(status.wifiConnected),
+            .bool(status.gatewayReachable),
+            .bool(status.internetReachable),
+            .bool(status.dnsWorking),
+            .bool(status.httpWorking),
+            .bool(status.captivePortalDetected),
+            .int(Int64(status.wifiInfo?.rssi ?? 0)),
+            .int(Int64(status.wifiInfo?.snr ?? 0)),
+            .double(status.internetLatency ?? 0),
+            .int(Int64(status.qualityScore)),
+            .text(errorLayer)
+        ])
     }
 
-    // MARK: - Cleanup
-
-    private func cleanupOldRecords() {
-        let retentionDays = Preferences.shared.historyRetentionDays
-        let daysParam = "-\(retentionDays) days"
-
-        cleanupTable("events", column: "timestamp", daysParam: daysParam)
-        cleanupTable("outages", column: "start_time", daysParam: daysParam, extraCondition: "AND resolved = 1")
-        cleanupTable("speed_tests", column: "timestamp", daysParam: daysParam)
+    func trackOutage(_ status: NetworkStatus, errorLayer: String?) {
+        if let layer = errorLayer, currentOutage == nil {
+            let start = Date()
+            execute(
+                "INSERT INTO outages (start_time, affected_layer, cause) VALUES (datetime('now', 'localtime'), ?, ?);",
+                [.text(layer), .text(status.issues.first?.description)]
+            )
+            currentOutage = (sqlite3_last_insert_rowid(db), layer, start)
+            hooks.notifyOutageStarted(layer: layer, time: start)
+        } else if errorLayer == nil, let outage = currentOutage {
+            let duration = Date().timeIntervalSince(outage.start)
+            let sql = """
+            UPDATE outages
+            SET end_time = datetime('now', 'localtime'), duration_seconds = ?, resolved = 1
+            WHERE id = ?;
+            """
+            execute(sql, [.int(Int64(duration)), .int(outage.id)])
+            currentOutage = nil
+            hooks.notifyOutageEnded(layer: outage.layer, duration: duration)
+        }
     }
 
-    private func cleanupTable(_ table: String, column: String, daysParam: String, extraCondition: String = "") {
-        let sql = "DELETE FROM \(table) WHERE \(column) < datetime('now', ?, 'localtime') \(extraCondition);"
-
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            logError("Failed to prepare cleanup for \(table): \(sqliteErrorMessage())")
-            return
+    func outages(limit: Int?) -> [OutageRecord] {
+        let sql = """
+        SELECT id, start_time, end_time, duration_seconds, affected_layer, cause, resolved
+        FROM outages
+        ORDER BY id DESC
+        LIMIT ?;
+        """
+        return dbQueue.sync {
+            query(sql, [.int(Int64(limit ?? -1))]) { row in  // A negative LIMIT means no limit
+                OutageRecord(
+                    id: row.int64(0),
+                    startTime: row.text(1) ?? "",
+                    endTime: row.text(2),
+                    durationSeconds: row.isNull(3) ? nil : row.int(3),
+                    affectedLayer: row.text(4) ?? "",
+                    cause: row.text(5),
+                    resolved: row.int(6) == 1
+                )
+            }
         }
-        defer { sqlite3_finalize(stmt) }
+    }
 
-        sqlite3_bind_text(stmt, 1, daysParam, -1, nil)
-
-        let stepResult = sqlite3_step(stmt)
-        if stepResult != SQLITE_DONE {
-            logError("Failed to cleanup \(table): \(sqliteErrorMessage())")
+    /// Calls `body` with each event as a CSV line, newest first.
+    /// - Returns: The number of rows, or nil if the query failed
+    func forEachEventCSVRow(limit: Int = -1, _ body: (String) -> Void) -> Int? {
+        let sql = """
+        SELECT timestamp, interface_type, gateway_reachable, internet_reachable,
+               dns_working, http_working, rssi, snr, latency_ms, quality_score, error_layer
+        FROM events
+        ORDER BY id DESC
+        LIMIT ?;
+        """
+        return forEachRow(sql, [.int(Int64(limit))]) { row in
+            let fields = (0...10).map { row.text(Int32($0)) ?? "" }
+            body(fields.joined(separator: ",") + "\n")
         }
+    }
+}
+
+// MARK: - Schema
+
+private extension HistoryStore {
+    func createTables() {
+        execute("""
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            interface_type TEXT,
+            wifi_connected INTEGER,
+            gateway_reachable INTEGER,
+            internet_reachable INTEGER,
+            dns_working INTEGER,
+            http_working INTEGER,
+            captive_portal INTEGER,
+            rssi INTEGER,
+            snr INTEGER,
+            latency_ms REAL,
+            quality_score INTEGER,
+            error_layer TEXT
+        );
+        """)
+        execute("""
+        CREATE TABLE IF NOT EXISTS outages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_time TEXT NOT NULL,
+            end_time TEXT,
+            duration_seconds INTEGER,
+            affected_layer TEXT,
+            cause TEXT,
+            resolved INTEGER DEFAULT 0
+        );
+        """)
+        createSpeedTestsTableAndIndexes()
+    }
+
+    func createSpeedTestsTableAndIndexes() {
+        execute("""
+        CREATE TABLE IF NOT EXISTS speed_tests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
+            download_speed REAL,
+            upload_speed REAL,
+            server TEXT
+        );
+        """)
+        execute("CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp);")
+        execute("CREATE INDEX IF NOT EXISTS idx_outages_start ON outages(start_time);")
+    }
+
+    func cleanupOldRecords() {
+        let cutoff = [SQLValue.text("-\(preferences().historyRetentionDays) days")]
+        execute("DELETE FROM events WHERE timestamp < datetime('now', ?, 'localtime');", cutoff)
+        execute("DELETE FROM outages WHERE start_time < datetime('now', ?, 'localtime') AND resolved = 1;", cutoff)
+        execute("DELETE FROM speed_tests WHERE timestamp < datetime('now', ?, 'localtime');", cutoff)
+    }
+}
+
+// MARK: - SQLite Access
+
+private enum SQLValue {
+    case text(String?)
+    case int(Int64)
+    case double(Double)
+
+    static func bool(_ value: Bool) -> SQLValue { .int(value ? 1 : 0) }
+
+    func bind(to statement: OpaquePointer, at index: Int32) -> Int32 {
+        switch self {
+        case .text(let value): return sqlite3_bind_text(statement, index, value, -1, sqliteTransient)
+        case .int(let value): return sqlite3_bind_int64(statement, index, value)
+        case .double(let value): return sqlite3_bind_double(statement, index, value)
+        }
+    }
+}
+
+/// The current row of a running query
+private struct SQLRow {
+    let statement: OpaquePointer
+
+    func isNull(_ column: Int32) -> Bool { sqlite3_column_type(statement, column) == SQLITE_NULL }
+    func int64(_ column: Int32) -> Int64 { sqlite3_column_int64(statement, column) }
+    func int(_ column: Int32) -> Int { Int(int64(column)) }
+    func text(_ column: Int32) -> String? { sqlite3_column_text(statement, column).map { String(cString: $0) } }
+}
+
+private extension HistoryStore {
+    func execute(_ sql: String, _ values: [SQLValue] = []) {
+        _ = forEachRow(sql, values) { _ in }
+    }
+
+    func query<T>(_ sql: String, _ values: [SQLValue], _ transform: (SQLRow) -> T) -> [T] {
+        var results: [T] = []
+        _ = forEachRow(sql, values) { results.append(transform($0)) }
+        return results
+    }
+
+    /// Runs a statement, calling `body` for every row it returns.
+    /// - Returns: The number of rows, or nil if the statement failed
+    func forEachRow(_ sql: String, _ values: [SQLValue], _ body: (SQLRow) -> Void) -> Int? {
+        var prepared: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &prepared, nil) == SQLITE_OK, let statement = prepared else {
+            logError("Failed to prepare statement: \(sqliteErrorMessage())")
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+
+        for (offset, value) in values.enumerated()
+        where value.bind(to: statement, at: Int32(offset + 1)) != SQLITE_OK {
+            logError("Failed to bind parameter \(offset + 1): \(sqliteErrorMessage())")
+            return nil
+        }
+
+        var rowCount = 0
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
+            body(SQLRow(statement: statement))
+            rowCount += 1
+            result = sqlite3_step(statement)
+        }
+        guard result == SQLITE_DONE else {
+            logError("Failed to run statement: \(sqliteErrorMessage())")
+            return nil
+        }
+        return rowCount
+    }
+
+    func sqliteErrorMessage() -> String {
+        db.map { String(cString: sqlite3_errmsg($0)) } ?? "Database not open"
     }
 }

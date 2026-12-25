@@ -9,7 +9,7 @@ on:
 jobs:
   lint:
     name: SwiftLint
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,24 +21,18 @@ jobs:
         run: swiftlint lint Sources/ --strict --reporter github-actions-logging
 
       - name: Lint Tests
-        run: swiftlint lint Tests/ --config Tests/.swiftlint.yml --reporter github-actions-logging
+        run: swiftlint lint Tests/ --config Tests/.swiftlint.yml --strict --reporter github-actions-logging
 
   build:
     name: Build & Test
-    needs: lint
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-13, macos-14]
+        os: [macos-15, macos-26]
       fail-fast: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Swift
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: '5.9'
 
       - name: Build (Debug)
         run: swift build
@@ -108,14 +102,14 @@ jobs:
 
       - name: Archive Release Binary
         uses: actions/upload-artifact@v4
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         with:
           name: TooCheapFi-macos
           path: .build/release/TooCheapFi
 
       - name: Upload Coverage
         uses: codecov/codecov-action@v4
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         with:
           files: coverage.lcov
           fail_ci_if_error: false
@@ -123,17 +117,12 @@ jobs:
 
   release:
     name: Release
-    needs: build
-    runs-on: macos-14
+    needs: [lint, build]
+    runs-on: macos-15
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Swift
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: '5.9'
 
       - name: Build Universal Binary
         run: |

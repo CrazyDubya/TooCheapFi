@@ -1,249 +1,159 @@
 import XCTest
 @testable import TooCheapFiCore
 
-/// Tests for quality score calculations using production IssueAnalyzer
 final class QualityScoreTests: XCTestCase {
+    private var preferences = Preferences()
 
-    private var analyzer: IssueAnalyzer!
-
-    override func setUp() {
-        super.setUp()
-        analyzer = IssueAnalyzer()
+    private func analyze(_ status: NetworkStatus) -> IssueAnalyzer.AnalysisResult {
+        let preferences = self.preferences
+        return IssueAnalyzer { preferences }.analyze(status)
     }
 
-    // MARK: - Quality Level Tests (Using Production ConnectionQuality)
-
-    func testQualityFromScore_Excellent() {
-        // ConnectionQuality.excellent requires score 80-100
-        XCTAssertEqual(ConnectionQuality.excellent.score, 100)
+    private func titles(_ status: NetworkStatus) -> [String] {
+        analyze(status).issues.map { $0.title }
     }
 
-    func testQualityFromScore_Good() {
-        XCTAssertEqual(ConnectionQuality.good.score, 75)
+    private func channelStatus(networks: Int, recommended: Int? = nil) -> NetworkStatus {
+        NetworkStatus.onWiFi(.sample(channel: 6, band: "2.4 GHz")).with {
+            $0.recommendedChannel = recommended
+            $0.channelAnalysis = [ChannelAnalysis(
+                channel: 6,
+                band: "2.4 GHz",
+                networksOnChannel: networks,
+                networksOnAdjacentChannels: 0,
+                strongestCompetitorRSSI: -60,
+                congestionLevel: "",
+                isRecommended: false
+            )]
+        }
     }
 
-    func testQualityFromScore_Fair() {
-        XCTAssertEqual(ConnectionQuality.fair.score, 50)
+    // MARK: - Quality Levels
+
+    func testQualityLevelBoundaries() {
+        let expected: [(Int, ConnectionQuality)] = [
+            (100, .excellent), (80, .excellent), (79, .good), (60, .good),
+            (59, .fair), (40, .fair), (39, .poor), (1, .poor), (0, .none)
+        ]
+        for (score, quality) in expected {
+            XCTAssertEqual(ConnectionQuality.from(score: score), quality, "Score \(score)")
+        }
     }
 
-    func testQualityFromScore_Poor() {
-        XCTAssertEqual(ConnectionQuality.poor.score, 25)
+    // MARK: - Connectivity
+
+    func testPerfectConnection() {
+        let result = analyze(.onWiFi(.sample()))
+        XCTAssertEqual(result.qualityScore, 100)
+        XCTAssertEqual(result.overallQuality, .excellent)
+        XCTAssertTrue(result.issues.isEmpty)
+        XCTAssertTrue(result.recommendations.isEmpty)
     }
 
-    func testQualityFromScore_None() {
-        XCTAssertEqual(ConnectionQuality.none.score, 0)
+    func testEachFailedLayer() {
+        let cases: [(NetworkStatus, Int, String)] = [
+            (.unknown, 0, "No Network Interface"),
+            (NetworkStatus.online.with { $0.gatewayReachable = false }, 10, "Router Unreachable"),
+            (NetworkStatus.online.with { $0.internetReachable = false }, 20, "No Internet Connection"),
+            (NetworkStatus.online.with { $0.captivePortalDetected = true }, 25, "Captive Portal Detected"),
+            (NetworkStatus.online.with { $0.dnsWorking = false }, 30, "DNS Not Working")
+        ]
+        for (status, score, title) in cases {
+            let result = analyze(status)
+            XCTAssertEqual(result.qualityScore, score, title)
+            XCTAssertEqual(result.issues.map { $0.title }, [title])
+            XCTAssertEqual(result.recommendations.count, 1, title)
+        }
     }
 
-    // MARK: - Signal Penalty Tests (Using Production SignalQuality)
-
-    func testSignalPenalty_Excellent() {
-        let quality = SignalQuality.from(rssi: -45)
-        XCTAssertEqual(quality, .excellent, "RSSI -45 should be excellent signal")
+    func testHTTPFailurePenalty() {
+        XCTAssertEqual(analyze(NetworkStatus.online.with { $0.httpWorking = false }).qualityScore, 90)
     }
 
-    func testSignalPenalty_Good() {
-        let quality = SignalQuality.from(rssi: -55)
-        XCTAssertEqual(quality, .good, "RSSI -55 should be good signal")
+    func testCaptivePortalURLIsInTheSteps() {
+        let result = analyze(NetworkStatus.online.with {
+            $0.captivePortalDetected = true
+            $0.captivePortalURL = "http://login.example"
+        })
+        XCTAssertEqual(result.recommendations.first?.steps.last, "Or go directly to: http://login.example")
     }
 
-    func testSignalPenalty_Fair() {
-        let quality = SignalQuality.from(rssi: -68)
-        XCTAssertEqual(quality, .fair, "RSSI -68 should be fair signal")
+    // MARK: - Penalties
+
+    func testLatencyPenalties() {
+        for (latency, score) in [(30.0, 100), (31, 95), (50, 95), (51, 90), (100, 90), (101, 80)] {
+            let status = NetworkStatus.online.with { $0.internetLatency = latency }
+            XCTAssertEqual(analyze(status).qualityScore, score, "\(latency) ms")
+        }
     }
 
-    func testSignalPenalty_Weak() {
-        let quality = SignalQuality.from(rssi: -75)
-        XCTAssertEqual(quality, .weak, "RSSI -75 should be weak signal")
+    func testSignalPenalties() {
+        for (rssi, score) in [(-50, 100), (-60, 95), (-70, 85), (-80, 70), (-81, 50)] {
+            // Fixed SNR of 40, so that only the signal changes
+            let status = NetworkStatus.onWiFi(.sample(rssi: rssi, noise: rssi - 40))
+            XCTAssertEqual(analyze(status).qualityScore, score, "\(rssi) dBm")
+        }
     }
 
-    func testSignalPenalty_VeryWeak() {
-        let quality = SignalQuality.from(rssi: -85)
-        XCTAssertEqual(quality, .veryWeak, "RSSI -85 should be very weak signal")
+    func testSNRPenalties() {
+        for (snr, score) in [(25, 100), (24, 90), (15, 90), (14, 80)] {
+            let status = NetworkStatus.onWiFi(.sample(rssi: -45, noise: -45 - snr))
+            XCTAssertEqual(analyze(status).qualityScore, score, "\(snr) dB")
+        }
     }
 
-    // MARK: - IssueAnalyzer Integration Tests
+    func testCongestionPenalties() {
+        for (networks, score) in [(2, 100), (3, 95), (5, 95), (6, 90), (10, 90), (11, 85)] {
+            XCTAssertEqual(analyze(channelStatus(networks: networks)).qualityScore, score, "\(networks) networks")
+        }
+    }
 
-    func testAnalyze_PerfectConnection() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .wifi
-        status.gatewayReachable = true
-        status.internetReachable = true
-        status.dnsWorking = true
-        status.httpWorking = true
-        status.captivePortalDetected = false
-        status.internetLatency = 15.0
-        status.wifiInfo = WiFiInfo(
-            ssid: "TestNetwork",
-            bssid: "00:11:22:33:44:55",
-            rssi: -45,
-            noise: -90,
-            channel: 6,
-            channelBand: "2.4 GHz",
-            channelWidth: 40,
-            transmitRate: 300.0,
-            phyMode: "802.11n",
-            security: "WPA2",
-            signalQuality: .excellent
+    func testThresholdsComeFromPreferences() {
+        preferences.latencyGood = 200
+        preferences.latencyFair = 200
+        preferences.latencyPoor = 200
+        preferences.speedSlow = 400
+        let status = NetworkStatus.onWiFi(.sample(rate: 300)).with { $0.internetLatency = 150 }
+        XCTAssertEqual(analyze(status).qualityScore, 100)
+        XCTAssertEqual(titles(status), ["Slow Connection Speed"])
+    }
+
+    // MARK: - Wi-Fi Issues
+
+    func testSignalIssues() {
+        XCTAssertEqual(titles(.onWiFi(.sample(rssi: -70, noise: -110))), [])
+        XCTAssertEqual(titles(.onWiFi(.sample(rssi: -71, noise: -110))), ["Weak Signal"])
+        XCTAssertEqual(titles(.onWiFi(.sample(rssi: -81, noise: -120))), ["Very Weak Signal"])
+    }
+
+    func testInterferenceIssue() {
+        XCTAssertEqual(titles(.onWiFi(.sample(rssi: -45, noise: -55))), ["High Interference"])
+    }
+
+    func testSecurityIssue() {
+        for security in ["WEP (Insecure)", "Open (No Security)"] {
+            XCTAssertEqual(titles(.onWiFi(.sample(security: security))), ["Weak Security"])
+        }
+    }
+
+    func testCongestionIssue_OnlyWhenThereIsABetterChannel() {
+        XCTAssertEqual(titles(channelStatus(networks: 6, recommended: 11)), ["Channel Congestion"])
+        XCTAssertEqual(titles(channelStatus(networks: 5, recommended: 11)), [])
+        XCTAssertEqual(titles(channelStatus(networks: 6)), [])
+    }
+
+    func testFasterBandIssue() {
+        let neighbor = NeighboringNetwork(
+            ssid: "Home", bssid: "", rssi: -60, channel: 36, channelBand: "5 GHz", security: ""
         )
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertGreaterThanOrEqual(result.qualityScore, 80, "Perfect connection should have high score")
-        XCTAssertEqual(result.overallQuality, .excellent, "Perfect connection should be excellent quality")
-        XCTAssertTrue(result.issues.isEmpty || result.issues.allSatisfy { $0.severity == .info },
-                     "Perfect connection should have no critical issues")
+        let on24GHz = NetworkStatus.onWiFi(.sample(channel: 6, band: "2.4 GHz"))
+        XCTAssertEqual(titles(on24GHz.with { $0.neighboringNetworks = [neighbor] }), ["5 GHz Available"])
+        XCTAssertEqual(titles(on24GHz), [])
     }
 
-    func testAnalyze_NoConnection() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .none
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertEqual(result.qualityScore, 0, "No connection should yield score of 0")
-        XCTAssertEqual(result.overallQuality, .none, "No connection should be none quality")
-        XCTAssertFalse(result.issues.isEmpty, "No connection should have issues")
-    }
-
-    func testAnalyze_GatewayUnreachable() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .wifi
-        status.gatewayReachable = false
-        status.internetReachable = false
-        status.dnsWorking = false
-        status.httpWorking = false
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertEqual(result.qualityScore, 10, "Gateway unreachable should yield score of 10")
-        XCTAssertTrue(result.issues.contains { $0.severity == .critical },
-                     "Gateway unreachable should have critical issues")
-    }
-
-    func testAnalyze_NoInternet() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .wifi
-        status.gatewayReachable = true
-        status.internetReachable = false
-        status.dnsWorking = false
-        status.httpWorking = false
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertEqual(result.qualityScore, 20, "No internet should yield score of 20")
-    }
-
-    func testAnalyze_CaptivePortal() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .wifi
-        status.gatewayReachable = true
-        status.internetReachable = true
-        status.captivePortalDetected = true
-        status.dnsWorking = false
-        status.httpWorking = false
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertEqual(result.qualityScore, 25, "Captive portal should yield score of 25")
-        XCTAssertTrue(result.issues.contains { $0.title.contains("Captive Portal") },
-                     "Should detect captive portal issue")
-    }
-
-    func testAnalyze_DNSFailure() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .wifi
-        status.gatewayReachable = true
-        status.internetReachable = true
-        status.captivePortalDetected = false
-        status.dnsWorking = false
-        status.httpWorking = false
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertEqual(result.qualityScore, 30, "DNS failure should yield score of 30")
-        XCTAssertTrue(result.issues.contains { $0.title.contains("DNS") },
-                     "Should detect DNS issue")
-    }
-
-    func testAnalyze_WeakSignal() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .wifi
-        status.gatewayReachable = true
-        status.internetReachable = true
-        status.dnsWorking = true
-        status.httpWorking = true
-        status.captivePortalDetected = false
-        status.wifiInfo = WiFiInfo(
-            ssid: "TestNetwork",
-            bssid: "00:11:22:33:44:55",
-            rssi: -85,
-            noise: -90,
-            channel: 6,
-            channelBand: "2.4 GHz",
-            channelWidth: 20,
-            transmitRate: 54.0,
-            phyMode: "802.11n",
-            security: "WPA2",
-            signalQuality: .veryWeak
-        )
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertLessThan(result.qualityScore, 80, "Weak signal should reduce score")
-        XCTAssertTrue(result.issues.contains { $0.category == .wifi },
-                     "Should detect WiFi signal issue")
-    }
-
-    func testAnalyze_HighLatency() {
-        var status = NetworkStatus.unknown
-        status.interfaceType = .wifi
-        status.gatewayReachable = true
-        status.internetReachable = true
-        status.dnsWorking = true
-        status.httpWorking = true
-        status.captivePortalDetected = false
-        status.internetLatency = 150.0  // High latency
-
-        let result = analyzer.analyze(status)
-
-        XCTAssertLessThan(result.qualityScore, 100, "High latency should reduce score")
-    }
-
-    // MARK: - Issue Severity Tests
-
-    func testIssueSeverity_Comparable() {
-        XCTAssertLessThan(IssueSeverity.info, IssueSeverity.warning)
-        XCTAssertLessThan(IssueSeverity.warning, IssueSeverity.critical)
-        XCTAssertGreaterThan(IssueSeverity.critical, IssueSeverity.info)
-    }
-
-    // MARK: - NetworkIssue Tests
-
-    func testNetworkIssueCreation() {
-        let issue = NetworkIssue(
-            severity: .critical,
-            title: "Test Issue",
-            description: "Test description",
-            category: .connectivity
-        )
-
-        XCTAssertEqual(issue.severity, .critical)
-        XCTAssertEqual(issue.title, "Test Issue")
-        XCTAssertEqual(issue.category, .connectivity)
-    }
-
-    // MARK: - NetworkRecommendation Tests
-
-    func testNetworkRecommendationCreation() {
-        let recommendation = NetworkRecommendation(
-            priority: 1,
-            title: "Fix connection",
-            steps: ["Step 1", "Step 2", "Step 3"],
-            category: .connectivity
-        )
-
-        XCTAssertEqual(recommendation.priority, 1)
-        XCTAssertEqual(recommendation.title, "Fix connection")
-        XCTAssertEqual(recommendation.steps.count, 3)
+    func testIssuesAndRecommendationsAreSorted() {
+        let result = analyze(.onWiFi(.sample(rssi: -85, noise: -90, security: "WEP (Insecure)")))
+        XCTAssertEqual(result.issues.first?.severity, .critical)
+        XCTAssertEqual(result.recommendations.map { $0.priority }, [2, 4])
     }
 }

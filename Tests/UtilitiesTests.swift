@@ -36,26 +36,26 @@ final class UtilitiesTests: XCTestCase {
     // MARK: - Byte Formatting Tests
 
     func testFormatBytes_Small() {
-        XCTAssertTrue(formatBytes(0).contains("0") || formatBytes(0).contains("zero"))
+        XCTAssertTrue(["0", "zero"].contains { formatBytes(0).lowercased().contains($0) })
         XCTAssertTrue(formatBytes(512).contains("512") || formatBytes(512).lowercased().contains("bytes"))
     }
 
     func testFormatBytes_Kilobytes() {
         let result = formatBytes(1024)
         XCTAssertTrue(result.contains("1") && result.uppercased().contains("KB"),
-                     "1024 bytes should format as ~1 KB, got: \(result)")
+                      "1024 bytes should format as ~1 KB, got: \(result)")
     }
 
     func testFormatBytes_Megabytes() {
         let result = formatBytes(1048576)
         XCTAssertTrue(result.uppercased().contains("MB"),
-                     "1MB should contain 'MB', got: \(result)")
+                      "1MB should contain 'MB', got: \(result)")
     }
 
     func testFormatBytes_Gigabytes() {
         let result = formatBytes(Int64(1073741824))
         XCTAssertTrue(result.uppercased().contains("GB"),
-                     "1GB should contain 'GB', got: \(result)")
+                      "1GB should contain 'GB', got: \(result)")
     }
 
     // MARK: - Speed Formatting Tests
@@ -63,25 +63,25 @@ final class UtilitiesTests: XCTestCase {
     func testFormatSpeed_LowSpeed() {
         let result = formatSpeed(5.5)
         XCTAssertTrue(result.contains("5.50") && result.contains("Mbps"),
-                     "5.5 Mbps should format with 2 decimals, got: \(result)")
+                      "5.5 Mbps should format with 2 decimals, got: \(result)")
     }
 
     func testFormatSpeed_MediumSpeed() {
         let result = formatSpeed(50.5)
         XCTAssertTrue(result.contains("50.5") && result.contains("Mbps"),
-                     "50.5 Mbps should format with 1 decimal, got: \(result)")
+                      "50.5 Mbps should format with 1 decimal, got: \(result)")
     }
 
     func testFormatSpeed_HighSpeed() {
         let result = formatSpeed(500.0)
         XCTAssertTrue(result.contains("500") && result.contains("Mbps"),
-                     "500 Mbps should format as integer, got: \(result)")
+                      "500 Mbps should format as integer, got: \(result)")
     }
 
     func testFormatSpeed_GigabitSpeed() {
         let result = formatSpeed(1500.0)
         XCTAssertTrue(result.contains("1.5") && result.contains("Gbps"),
-                     "1500 Mbps should format as 1.5 Gbps, got: \(result)")
+                      "1500 Mbps should format as 1.5 Gbps, got: \(result)")
     }
 
     // MARK: - Quality Emoji Tests

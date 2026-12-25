@@ -1,89 +1,45 @@
 import Foundation
 
-/// Protocol for network request operations
-/// Allows mocking network calls in tests
+/// The network operations that `ConnectivityChecker` depends on.
+/// Tests supply their own implementation to simulate network conditions.
 public protocol NetworkRequestProvider {
-    /// Pings a host and returns success status and latency
-    func ping(host: String, timeout: TimeInterval) -> (success: Bool, latency: TimeInterval?)
+    /// Returns the default gateway IP address, if there is one
+    func defaultGateway() -> String?
 
-    /// Attempts TCP connection to host:port
-    func tcpConnect(host: String, port: Int, timeout: TimeInterval) -> (success: Bool, latency: TimeInterval?)
+    /// Pings a host. Latency is in milliseconds.
+    func ping(host: String, timeout: TimeInterval) -> (reachable: Bool, latency: Double?)
 
-    /// Resolves DNS for a domain
-    func resolveDNS(domain: String) -> (success: Bool, latency: TimeInterval?)
+    /// Attempts a TCP connection
+    func tcpConnect(host: String, port: Int, timeout: TimeInterval) -> Bool
 
-    /// Performs HTTP check for captive portal detection
-    func httpCheck(url: String) -> (success: Bool, isCaptivePortal: Bool, responseBody: String?)
+    /// Resolves a domain name. Latency is in milliseconds.
+    func resolveDNS(domain: String, timeout: TimeInterval) -> (resolved: Bool, latency: Double?)
+
+    /// Performs an HTTP GET request
+    func httpGet(url: String, timeout: TimeInterval) -> NetworkUtilities.HTTPResult
 }
 
 /// Default implementation using system network utilities
-public class SystemNetworkProvider: NetworkRequestProvider {
+public struct SystemNetworkProvider: NetworkRequestProvider {
     public init() {}
 
-    public func ping(host: String, timeout: TimeInterval) -> (success: Bool, latency: TimeInterval?) {
-        let result = NetworkUtilities.ping(host, timeout: timeout)
-        return (result.reachable, result.latency)
+    public func defaultGateway() -> String? {
+        NetworkUtilities.getDefaultGateway()
     }
 
-    public func tcpConnect(host: String, port: Int, timeout: TimeInterval) -> (success: Bool, latency: TimeInterval?) {
-        let startTime = CFAbsoluteTimeGetCurrent()
-        let connected = NetworkUtilities.tcpConnect(host: host, port: port, timeout: timeout)
-        let elapsed = (CFAbsoluteTimeGetCurrent() - startTime) * 1000
-        return (connected, connected ? elapsed : nil)
+    public func ping(host: String, timeout: TimeInterval) -> (reachable: Bool, latency: Double?) {
+        NetworkUtilities.ping(host, timeout: timeout)
     }
 
-    public func resolveDNS(domain: String) -> (success: Bool, latency: TimeInterval?) {
-        let result = NetworkUtilities.resolveDNS(domain, timeout: 5.0)
-        return (result.resolved, result.latency)
+    public func tcpConnect(host: String, port: Int, timeout: TimeInterval) -> Bool {
+        NetworkUtilities.tcpConnect(host: host, port: port, timeout: timeout)
     }
 
-    public func httpCheck(url: String) -> (success: Bool, isCaptivePortal: Bool, responseBody: String?) {
-        let result = NetworkUtilities.httpGet(url, timeout: 10.0)
-        let isCaptive = result.statusCode == 302 ||
-                        result.statusCode == 303 ||
-                        (result.body != nil && result.body != AppConstants.captivePortalExpectedResponse)
-        return (result.success, isCaptive, result.body)
-    }
-}
-
-/// Mock implementation for testing
-public class MockNetworkProvider: NetworkRequestProvider {
-    public var pingResult: (success: Bool, latency: TimeInterval?) = (true, 10.0)
-    public var tcpResult: (success: Bool, latency: TimeInterval?) = (true, 15.0)
-    public var dnsResult: (success: Bool, latency: TimeInterval?) = (true, 5.0)
-    public var httpResult: (success: Bool, isCaptivePortal: Bool, responseBody: String?) = (true, false, nil)
-
-    public var pingCallCount = 0
-    public var tcpCallCount = 0
-    public var dnsCallCount = 0
-    public var httpCallCount = 0
-
-    public init() {}
-
-    public func ping(host: String, timeout: TimeInterval) -> (success: Bool, latency: TimeInterval?) {
-        pingCallCount += 1
-        return pingResult
+    public func resolveDNS(domain: String, timeout: TimeInterval) -> (resolved: Bool, latency: Double?) {
+        NetworkUtilities.resolveDNS(domain, timeout: timeout)
     }
 
-    public func tcpConnect(host: String, port: Int, timeout: TimeInterval) -> (success: Bool, latency: TimeInterval?) {
-        tcpCallCount += 1
-        return tcpResult
-    }
-
-    public func resolveDNS(domain: String) -> (success: Bool, latency: TimeInterval?) {
-        dnsCallCount += 1
-        return dnsResult
-    }
-
-    public func httpCheck(url: String) -> (success: Bool, isCaptivePortal: Bool, responseBody: String?) {
-        httpCallCount += 1
-        return httpResult
-    }
-
-    public func reset() {
-        pingCallCount = 0
-        tcpCallCount = 0
-        dnsCallCount = 0
-        httpCallCount = 0
+    public func httpGet(url: String, timeout: TimeInterval) -> NetworkUtilities.HTTPResult {
+        NetworkUtilities.httpGet(url, timeout: timeout)
     }
 }

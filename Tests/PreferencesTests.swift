@@ -1,96 +1,90 @@
 import XCTest
 @testable import TooCheapFiCore
 
-/// Tests for the Preferences system
-/// Note: These tests validate the JSON serialization and default values
 final class PreferencesTests: XCTestCase {
-
-    // MARK: - Default Values Tests
-
-    func testDefaultCheckInterval() {
-        // Default check interval should be 5 seconds
-        let defaultInterval = 5
-        XCTAssertEqual(defaultInterval, 5, "Default check interval should be 5 seconds")
+    private func decode(_ json: String) throws -> Preferences {
+        try Preferences.decode(Data(json.utf8))
     }
 
-    func testDefaultPingTimeout() {
-        // Default ping timeout should be 2 seconds
-        let defaultTimeout = 2
-        XCTAssertEqual(defaultTimeout, 2, "Default ping timeout should be 2 seconds")
-    }
-
-    func testDefaultISPTargets() {
-        // Should have multiple ISP targets for redundancy
-        let targets = ["8.8.8.8", "1.1.1.1", "208.67.222.222"]
-        XCTAssertEqual(targets.count, 3, "Should have 3 default ISP targets")
-        XCTAssertTrue(targets.contains("8.8.8.8"), "Should include Google DNS")
-        XCTAssertTrue(targets.contains("1.1.1.1"), "Should include Cloudflare DNS")
-    }
-
-    func testDefaultDNSDomains() {
-        // Should have multiple DNS test domains for redundancy
-        let domains = ["apple.com", "cloudflare.com", "microsoft.com"]
-        XCTAssertEqual(domains.count, 3, "Should have 3 default DNS test domains")
-    }
-
-    func testDefaultHistoryRetention() {
-        // Default history retention should be 30 days
-        let retentionDays = 30
-        XCTAssertEqual(retentionDays, 30, "Default history retention should be 30 days")
-    }
-
-    // MARK: - JSON Encoding/Decoding Tests
-
-    func testPreferencesJSONRoundTrip() throws {
-        // Test that preferences can be encoded and decoded
-        struct TestPreferences: Codable, Equatable {
-            var checkIntervalSeconds: Int = 5
-            var pingTimeoutSeconds: Int = 2
-            var ispTestTargets: [String] = ["8.8.8.8", "1.1.1.1"]
-            var notificationsEnabled: Bool = true
-            var historyEnabled: Bool = true
-        }
-
-        let original = TestPreferences()
+    func testDefaultsAreValid() throws {
+        let defaults = Preferences()
+        var validated = defaults
+        validated.validate()
         let encoder = JSONEncoder()
-        encoder.outputFormatting = .prettyPrinted
-
-        let data = try encoder.encode(original)
-        let decoded = try JSONDecoder().decode(TestPreferences.self, from: data)
-
-        XCTAssertEqual(original, decoded, "Preferences should survive JSON round-trip")
+        encoder.outputFormatting = .sortedKeys
+        XCTAssertEqual(try encoder.encode(validated), try encoder.encode(defaults))
     }
 
-    func testPreferencesCustomValues() throws {
-        struct TestPreferences: Codable, Equatable {
-            var checkIntervalSeconds: Int = 5
-            var pingTimeoutSeconds: Int = 2
-        }
-
-        var prefs = TestPreferences()
-        prefs.checkIntervalSeconds = 10
-        prefs.pingTimeoutSeconds = 5
-
-        let data = try JSONEncoder().encode(prefs)
-        let decoded = try JSONDecoder().decode(TestPreferences.self, from: data)
-
-        XCTAssertEqual(decoded.checkIntervalSeconds, 10)
-        XCTAssertEqual(decoded.pingTimeoutSeconds, 5)
+    func testDefaultTargetsMatchConstants() {
+        XCTAssertEqual(Preferences().ispTestTargets, AppConstants.defaultISPTargets)
+        XCTAssertEqual(Preferences().dnsTestDomains, AppConstants.defaultDNSTestDomains)
     }
 
-    // MARK: - Validation Tests
+    // MARK: - Decoding
 
-    func testCheckIntervalMinimum() {
-        // Check interval should be at least 1 second
-        let minInterval = 1
-        let testValue = max(0, minInterval)
-        XCTAssertGreaterThanOrEqual(testValue, 1, "Check interval should be at least 1 second")
+    func testDecode_MissingKeysKeepDefaults() throws {
+        let prefs = try decode(#"{"rssiWeak": -85, "notifyOnRestore": false}"#)
+        XCTAssertEqual(prefs.rssiWeak, -85)
+        XCTAssertFalse(prefs.notifyOnRestore)
+        XCTAssertEqual(prefs.checkIntervalSeconds, 5)
+        XCTAssertTrue(prefs.notifyOnOutage)
     }
 
-    func testPingTimeoutReasonable() {
-        // Ping timeout should be between 1 and 10 seconds
-        let timeout = 2
-        XCTAssertGreaterThanOrEqual(timeout, 1, "Ping timeout should be at least 1 second")
-        XCTAssertLessThanOrEqual(timeout, 10, "Ping timeout should be at most 10 seconds")
+    func testDecode_IgnoresUnknownKeys() throws {
+        XCTAssertEqual(try decode(#"{"fromAnOldVersion": 1}"#).historyRetentionDays, 30)
+    }
+
+    func testDecode_Validates() throws {
+        XCTAssertEqual(try decode(#"{"checkIntervalSeconds": 0}"#).checkIntervalSeconds, 1)
+    }
+
+    func testDecode_RejectsMalformedFiles() {
+        XCTAssertThrowsError(try decode("{"))
+        XCTAssertThrowsError(try decode("[]"))
+        XCTAssertThrowsError(try decode(#"{"checkIntervalSeconds": "five"}"#))
+    }
+
+    func testRoundTrip() throws {
+        var prefs = Preferences()
+        prefs.checkIntervalSeconds = 42
+        prefs.ispTestTargets = ["9.9.9.9"]
+        prefs.compactMode = true
+        let decoded = try Preferences.decode(JSONEncoder().encode(prefs))
+        XCTAssertEqual(decoded.checkIntervalSeconds, 42)
+        XCTAssertEqual(decoded.ispTestTargets, ["9.9.9.9"])
+        XCTAssertTrue(decoded.compactMode)
+    }
+
+    // MARK: - Validation
+
+    func testValidate_ClampsRanges() {
+        var prefs = Preferences()
+        prefs.checkIntervalSeconds = 9999
+        prefs.pingTimeoutSeconds = -1
+        prefs.outageThresholdSeconds = -5
+        prefs.validate()
+        XCTAssertEqual(prefs.checkIntervalSeconds, 300)
+        XCTAssertEqual(prefs.pingTimeoutSeconds, 1)
+        XCTAssertEqual(prefs.outageThresholdSeconds, 0)
+    }
+
+    func testValidate_KeepsThresholdsOrdered() {
+        var prefs = Preferences()
+        prefs.rssiExcellent = -70
+        prefs.rssiGood = -50
+        prefs.latencyGood = 80
+        prefs.latencyFair = 20
+        prefs.validate()
+        XCTAssertEqual(prefs.rssiGood, -70)
+        XCTAssertEqual(prefs.latencyFair, 80)
+    }
+
+    func testValidate_RestoresEmptyTargets() {
+        var prefs = Preferences()
+        prefs.ispTestTargets = []
+        prefs.dnsTestDomains = []
+        prefs.validate()
+        XCTAssertFalse(prefs.ispTestTargets.isEmpty)
+        XCTAssertFalse(prefs.dnsTestDomains.isEmpty)
     }
 }

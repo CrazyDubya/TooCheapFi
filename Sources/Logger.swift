@@ -65,11 +65,16 @@ public final class Logger {
 
     // MARK: - Core Logging
 
-    public func log(_ level: LogLevel, _ message: String, file: String = #file, function: String = #function, line: Int = #line) {
+    public func log(
+        _ level: LogLevel,
+        _ message: String,
+        file: String = #file,
+        function: String = #function,
+        line: Int = #line
+    ) {
         guard shouldLog(level) else { return }
 
-        let fileName = (file as NSString).lastPathComponent
-        let formattedMessage = "[\(level.rawValue)] \(fileName):\(line) \(function) - \(message)"
+        let formattedMessage = Logger.format(level, message, file: file, function: function, line: line)
 
         // Log to os_log
         os_log("%{public}@", log: osLog, type: level.osLogType, formattedMessage)
@@ -78,6 +83,12 @@ public final class Logger {
         #if DEBUG
         writeToFile(formattedMessage)
         #endif
+    }
+
+    /// Builds the line that is written to the log
+    static func format(_ level: LogLevel, _ message: String, file: String, function: String, line: Int) -> String {
+        let fileName = (file as NSString).lastPathComponent
+        return "[\(level.rawValue)] \(fileName):\(line) \(function) - \(message)"
     }
 
     // MARK: - Private
@@ -111,22 +122,18 @@ public final class Logger {
 
             // Write startup marker
             let startMessage = "\n\n=== TooCheapFi Started at \(dateFormatter.string(from: Date())) ===\n"
-            if let data = startMessage.data(using: .utf8) {
-                logFileHandle?.write(data)
-            }
+            logFileHandle?.write(Data(startMessage.utf8))
         } catch {
-            os_log("Failed to open log file for writing: %{public}@", log: osLog, type: .error, error.localizedDescription)
+            os_log("Failed to open log file: %{public}@", log: osLog, type: .error, error.localizedDescription)
         }
         #endif
     }
 
     private func writeToFile(_ message: String) {
         fileQueue.async { [weak self] in
-            guard let self = self,
-                  let data = "\(self.dateFormatter.string(from: Date())) \(message)\n".data(using: .utf8) else {
-                return
-            }
-            self.logFileHandle?.write(data)
+            guard let self = self else { return }
+            let line = "\(self.dateFormatter.string(from: Date())) \(message)\n"
+            self.logFileHandle?.write(Data(line.utf8))
         }
     }
 }

@@ -3,6 +3,7 @@ import Foundation
 /// Handles multi-layer connectivity checks
 public struct ConnectivityChecker {
 
+    private let provider: NetworkRequestProvider
     private let ispTestTargets: [String]
     private let dnsTestDomains: [String]
     private let captivePortalURL: String
@@ -10,12 +11,14 @@ public struct ConnectivityChecker {
     private let httpTimeout: TimeInterval
 
     public init(
+        provider: NetworkRequestProvider = SystemNetworkProvider(),
         ispTestTargets: [String] = Preferences.shared.ispTestTargets,
         dnsTestDomains: [String] = Preferences.shared.dnsTestDomains,
-        captivePortalURL: String = "http://captive.apple.com/hotspot-detect.html",
+        captivePortalURL: String = AppConstants.captivePortalURL,
         pingTimeout: TimeInterval = TimeInterval(Preferences.shared.pingTimeoutSeconds),
         httpTimeout: TimeInterval = 5.0
     ) {
+        self.provider = provider
         self.ispTestTargets = ispTestTargets
         self.dnsTestDomains = dnsTestDomains
         self.captivePortalURL = captivePortalURL
@@ -40,25 +43,22 @@ public struct ConnectivityChecker {
     /// Checks if the default gateway is reachable
     /// Falls back to TCP if ICMP is blocked
     public func checkGateway() -> GatewayResult {
-        guard let gateway = NetworkUtilities.getDefaultGateway() else {
+        guard let gateway = provider.defaultGateway() else {
             return GatewayResult(reachable: false, gatewayIP: nil, latency: nil)
         }
 
         // Try ICMP ping first
-        let pingResult = NetworkUtilities.ping(gateway, timeout: pingTimeout)
+        let pingResult = provider.ping(host: gateway, timeout: pingTimeout)
         if pingResult.reachable {
             return GatewayResult(reachable: true, gatewayIP: gateway, latency: pingResult.latency)
         }
 
         // Fallback: Try TCP connection to common ports (80, 443, 53)
         // Many routers block ICMP but respond to TCP
-        for port in [80, 443, 53] {
-            if NetworkUtilities.tcpConnect(host: gateway, port: port, timeout: pingTimeout) {
-                return GatewayResult(reachable: true, gatewayIP: gateway, latency: nil)
-            }
+        let respondsToTCP = [80, 443, 53].contains { port in
+            provider.tcpConnect(host: gateway, port: port, timeout: pingTimeout)
         }
-
-        return GatewayResult(reachable: false, gatewayIP: gateway, latency: nil)
+        return GatewayResult(reachable: respondsToTCP, gatewayIP: gateway, latency: nil)
     }
 
     // MARK: - Internet Check (Layer 3)
@@ -79,29 +79,22 @@ public struct ConnectivityChecker {
     /// Tests ICMP first, falls back to TCP
     public func checkInternet() -> InternetResult {
         var testedTargets: [String] = []
-        var bestLatency: Double?
 
         // Try ICMP ping to each target
         for target in ispTestTargets {
             testedTargets.append(target)
-            let result = NetworkUtilities.ping(target, timeout: pingTimeout)
+            let result = provider.ping(host: target, timeout: pingTimeout)
 
             if result.reachable {
-                if let lat = result.latency {
-                    bestLatency = min(lat, bestLatency ?? .infinity)
-                }
-                return InternetResult(reachable: true, latency: bestLatency, testedTargets: testedTargets)
+                return InternetResult(reachable: true, latency: result.latency, testedTargets: testedTargets)
             }
         }
 
         // All ICMP tests failed - try TCP as fallback
-        for target in ispTestTargets {
-            if NetworkUtilities.tcpConnect(host: target, port: 53, timeout: pingTimeout) {
-                return InternetResult(reachable: true, latency: nil, testedTargets: testedTargets)
-            }
+        let respondsToTCP = ispTestTargets.contains { target in
+            provider.tcpConnect(host: target, port: 53, timeout: pingTimeout)
         }
-
-        return InternetResult(reachable: false, latency: nil, testedTargets: testedTargets)
+        return InternetResult(reachable: respondsToTCP, latency: nil, testedTargets: testedTargets)
     }
 
     // MARK: - DNS Check (Layer 4)
@@ -121,17 +114,13 @@ public struct ConnectivityChecker {
     /// Checks DNS resolution using multiple domains
     public func checkDNS() -> DNSResult {
         var testedDomains: [String] = []
-        var bestLatency: Double?
 
         for domain in dnsTestDomains {
             testedDomains.append(domain)
-            let result = NetworkUtilities.resolveDNS(domain, timeout: pingTimeout)
+            let result = provider.resolveDNS(domain: domain, timeout: pingTimeout)
 
             if result.resolved {
-                if let lat = result.latency {
-                    bestLatency = min(lat, bestLatency ?? .infinity)
-                }
-                return DNSResult(working: true, latency: bestLatency, testedDomains: testedDomains)
+                return DNSResult(working: true, latency: result.latency, testedDomains: testedDomains)
             }
         }
 
@@ -154,7 +143,7 @@ public struct ConnectivityChecker {
 
     /// Checks HTTP connectivity and detects captive portals
     public func checkHTTP() -> HTTPResult {
-        let result = NetworkUtilities.httpGet(captivePortalURL, timeout: httpTimeout)
+        let result = provider.httpGet(url: captivePortalURL, timeout: httpTimeout)
 
         guard result.success, let statusCode = result.statusCode else {
             return HTTPResult(httpWorking: false, captivePortalDetected: false, captivePortalURL: nil)
