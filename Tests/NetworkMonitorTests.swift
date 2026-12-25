@@ -45,5 +45,6 @@ final class NetworkMonitorTests: XCTestCase {
         // IssueAnalyzer recognizes insecure networks by these words
         XCTAssertTrue(analyzer.securityString(from: .none).contains("Open"))
         XCTAssertTrue(analyzer.securityString(from: .WEP).contains("WEP"))
+        XCTAssertFalse(analyzer.securityString(from: .OWE).contains("Open"))
     }
 }

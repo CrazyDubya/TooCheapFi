@@ -99,10 +99,7 @@ public enum NetworkUtilities {
         let semaphore = DispatchSemaphore(value: 0)
         var resolved = false
 
-        guard let hostRef = CFHostCreateWithName(nil, domain as CFString) else {
-            return (false, nil)
-        }
-        let host = hostRef.takeRetainedValue()
+        let host = CFHostCreateWithName(nil, domain as CFString).takeRetainedValue()
 
         // Timeout handler
         DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {

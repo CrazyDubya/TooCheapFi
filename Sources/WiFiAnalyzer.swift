@@ -141,6 +141,7 @@ extension WiFiAnalyzer {
         case .band2GHz: return "2.4 GHz"
         case .band5GHz: return "5 GHz"
         case .band6GHz: return "6 GHz"
+        case .bandUnknown: return "Unknown"
         @unknown default: return "Unknown"
         }
     }
@@ -151,6 +152,7 @@ extension WiFiAnalyzer {
         case .width40MHz: return 40
         case .width80MHz: return 80
         case .width160MHz: return 160
+        case .widthUnknown: return 0
         @unknown default: return 0
         }
     }
@@ -163,6 +165,7 @@ extension WiFiAnalyzer {
         case .mode11n: return "802.11n (Wi-Fi 4)"
         case .mode11ac: return "802.11ac (Wi-Fi 5)"
         case .mode11ax: return "802.11ax (Wi-Fi 6)"
+        case .mode11be: return "802.11be (Wi-Fi 7)"
         case .modeNone: return "None"
         @unknown default: return "Unknown"
         }
@@ -174,13 +177,19 @@ extension WiFiAnalyzer {
         case .none: return "Open (No Security)"
         case .WEP: return "WEP (Insecure)"
         case .wpaPersonal: return "WPA Personal"
+        case .wpaPersonalMixed: return "WPA/WPA2 Personal"
         case .wpaEnterprise: return "WPA Enterprise"
+        case .wpaEnterpriseMixed: return "WPA/WPA2 Enterprise"
         case .wpa2Personal: return "WPA2 Personal"
         case .wpa2Enterprise: return "WPA2 Enterprise"
         case .wpa3Personal: return "WPA3 Personal"
         case .wpa3Enterprise: return "WPA3 Enterprise"
         case .wpa3Transition: return "WPA3 Transition"
         case .dynamicWEP: return "Dynamic WEP"
+        case .personal: return "Personal"
+        case .enterprise: return "Enterprise"
+        case .OWE: return "OWE (Encrypted)"
+        case .oweTransition: return "Open or OWE"
         case .unknown: return "Unknown"
         @unknown default: return "Unknown"
         }
