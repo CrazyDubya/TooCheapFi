@@ -50,6 +50,8 @@ class Toocheapfi < Formula
         <string>#{version}</string>
         <key>LSMinimumSystemVersion</key>
         <string>12.0</string>
+        <key>NSAppTransportSecurity</key>
+        <dict><key>NSExceptionDomains</key><dict><key>captive.apple.com</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
         <key>LSUIElement</key>
         <true/>
         <key>NSHighResolutionCapable</key>

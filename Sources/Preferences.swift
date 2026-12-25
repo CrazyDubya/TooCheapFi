@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 public struct Preferences: Codable {
@@ -93,7 +94,7 @@ public struct Preferences: Codable {
 
     // MARK: - Singleton
 
-    public static var shared: Preferences = Preferences.load()
+    public static var shared = Preferences.load()
 
     // MARK: - File Paths
 
@@ -146,21 +147,29 @@ public struct Preferences: Codable {
         }
 
         do {
-            let data = try Data(contentsOf: configPath)
-            var prefs = try JSONDecoder().decode(Preferences.self, from: data)
-            prefs.validate()
-            return prefs
+            return try decode(Data(contentsOf: configPath))
         } catch {
+            // Leave the file alone: it may just contain a typo the user can fix
             logError("Failed to load preferences, using defaults: \(error)")
-            var defaults = Preferences()
-            defaults.validate()
-            do {
-                try defaults.save()
-            } catch {
-                logError("Failed to save default preferences: \(error)")
-            }
-            return defaults
+            return Preferences()
         }
+    }
+
+    /// Decodes and validates a config file. Keys missing from the file keep their default values.
+    static func decode(_ data: Data) throws -> Preferences {
+        let defaults = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Preferences()))
+        let custom = try JSONSerialization.jsonObject(with: data)
+        guard var merged = defaults as? [String: Any], let overrides = custom as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        merged.merge(overrides) { _, override in override }
+
+        var prefs = try JSONDecoder().decode(
+            Preferences.self,
+            from: JSONSerialization.data(withJSONObject: merged)
+        )
+        prefs.validate()
+        return prefs
     }
 
     public func save() throws {
@@ -194,7 +203,3 @@ public struct Preferences: Codable {
 
     public init() {}
 }
-
-// MARK: - AppKit Import for NSWorkspace
-
-import AppKit

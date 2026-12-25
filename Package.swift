@@ -21,14 +21,13 @@ let package = Package(
         .target(
             name: "TooCheapFiCore",
             path: "Sources",
-            exclude: ["main.swift"]
+            exclude: ["App"]
         ),
         // Executable that depends on core library
         .executableTarget(
             name: "TooCheapFi",
             dependencies: ["TooCheapFiCore"],
-            path: "Sources",
-            sources: ["main.swift"]
+            path: "Sources/App"
         ),
         // Tests that can now import the core library
         .testTarget(

@@ -25,7 +25,7 @@ public protocol NetworkEventObserver: AnyObject {
 }
 
 // Default implementations (all optional)
-extension NetworkEventObserver {
+public extension NetworkEventObserver {
     func onStatusChanged(from oldStatus: NetworkStatus?, to newStatus: NetworkStatus) {}
     func onOutageStarted(layer: String, time: Date) {}
     func onOutageEnded(layer: String, duration: TimeInterval) {}
@@ -43,7 +43,7 @@ public final class EventHookManager {
     private var observers = NSHashTable<AnyObject>.weakObjects()
     private let queue = DispatchQueue(label: "com.toocheapfi.hooks", qos: .utility)
 
-    private init() {}
+    init() {}
 
     // MARK: - Observer Management
 
@@ -150,8 +150,14 @@ public final class ScriptHookRunner: NetworkEventObserver {
     private let scriptsPath: URL
     private let scriptQueue = DispatchQueue(label: "com.toocheapfi.scripts", qos: .utility)
 
-    public init() {
-        scriptsPath = Preferences.configDirectory.appendingPathComponent("hooks")
+    /// - Parameters:
+    ///   - scriptsPath: Directory holding the hook scripts, created if missing
+    ///   - manager: The event source to register with
+    public init(
+        scriptsPath: URL = Preferences.configDirectory.appendingPathComponent("hooks"),
+        manager: EventHookManager = .shared
+    ) {
+        self.scriptsPath = scriptsPath
 
         // Create hooks directory if needed
         do {
@@ -164,31 +170,31 @@ public final class ScriptHookRunner: NetworkEventObserver {
         }
 
         // Register as observer
-        EventHookManager.shared.addObserver(self)
+        manager.addObserver(self)
         logInfo("Script hook runner initialized at \(scriptsPath.path)")
     }
 
     // MARK: - NetworkEventObserver
 
-    func onOutageStarted(layer: String, time: Date) {
+    public func onOutageStarted(layer: String, time: Date) {
         let timestamp = ISO8601DateFormatter().string(from: time)
         runScript("on-outage-start", args: [layer, timestamp])
     }
 
-    func onOutageEnded(layer: String, duration: TimeInterval) {
+    public func onOutageEnded(layer: String, duration: TimeInterval) {
         runScript("on-outage-end", args: [layer, String(Int(duration))])
     }
 
-    func onQualityChanged(from oldQuality: ConnectionQuality, to newQuality: ConnectionQuality) {
-        runScript("on-quality-change", args: [oldQuality.rawValue, newQuality.rawValue])
+    public func onQualityChanged(from oldQuality: ConnectionQuality, to newQuality: ConnectionQuality) {
+        runScript("on-quality-change", args: [String(describing: oldQuality), String(describing: newQuality)])
     }
 
-    func onSpeedTestCompleted(result: SpeedTestResult) {
+    public func onSpeedTestCompleted(result: SpeedTestResult) {
         let speed = result.downloadSpeed.map { String(Int($0)) } ?? "0"
         runScript("on-speed-test", args: [speed, result.testServer])
     }
 
-    func onSignalDrop(from oldRSSI: Int, to newRSSI: Int) {
+    public func onSignalDrop(from oldRSSI: Int, to newRSSI: Int) {
         runScript("on-signal-drop", args: [String(oldRSSI), String(newRSSI)])
     }
 
@@ -224,20 +230,6 @@ public final class ScriptHookRunner: NetworkEventObserver {
             } catch {
                 logError("Failed to run hook script '\(name)': \(error)")
             }
-        }
-    }
-}
-
-// MARK: - ConnectionQuality Extension
-
-extension ConnectionQuality {
-    var rawValue: String {
-        switch self {
-        case .excellent: return "excellent"
-        case .good: return "good"
-        case .fair: return "fair"
-        case .poor: return "poor"
-        case .none: return "none"
         }
     }
 }

@@ -2,8 +2,7 @@
 
 # Paths to include/exclude
 included:
-  - Sources
-  - Tests
+  - Sources  # Tests have their own config: Tests/.swiftlint.yml
 
 excluded:
   - .build

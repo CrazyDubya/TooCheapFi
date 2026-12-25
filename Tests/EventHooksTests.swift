@@ -1,169 +1,111 @@
 import XCTest
 @testable import TooCheapFiCore
 
-/// Tests for the event hooks system
 final class EventHooksTests: XCTestCase {
+    private final class Recorder: NetworkEventObserver {
+        var events: [String] = []
 
-    // MARK: - Observer Registration Tests
-
-    func testObserverCountStartsAtZero() {
-        // A fresh manager should have no observers
-        // Note: We can't test the shared instance directly since it may have observers
-        let count = 0  // Simulated
-        XCTAssertEqual(count, 0, "Initial observer count should be 0")
-    }
-
-    func testAddObserverIncreasesCount() {
-        var count = 0
-        count += 1  // Simulated add
-        XCTAssertEqual(count, 1, "Adding observer should increase count")
-    }
-
-    func testRemoveObserverDecreasesCount() {
-        var count = 1
-        count -= 1  // Simulated remove
-        XCTAssertEqual(count, 0, "Removing observer should decrease count")
-    }
-
-    // MARK: - Quality Change Detection Tests
-
-    func testQualityChangeDetection_SameQuality() {
-        let oldQuality = "excellent"
-        let newQuality = "excellent"
-        let changed = oldQuality != newQuality
-        XCTAssertFalse(changed, "Same quality should not trigger change")
-    }
-
-    func testQualityChangeDetection_DifferentQuality() {
-        let oldQuality = "excellent"
-        let newQuality = "good"
-        let changed = oldQuality != newQuality
-        XCTAssertTrue(changed, "Different quality should trigger change")
-    }
-
-    func testQualityChangeDetection_Degradation() {
-        let qualities = ["excellent", "good", "fair", "poor", "none"]
-        for i in 0..<qualities.count - 1 {
-            let old = qualities[i]
-            let new = qualities[i + 1]
-            XCTAssertNotEqual(old, new, "Quality degradation should be detected")
+        func onOutageStarted(layer: String, time: Date) { events.append("start \(layer)") }
+        func onOutageEnded(layer: String, duration: TimeInterval) { events.append("end \(layer)") }
+        func onQualityChanged(from oldQuality: ConnectionQuality, to newQuality: ConnectionQuality) {
+            events.append("quality \(oldQuality) \(newQuality)")
         }
+        func onSignalDrop(from oldRSSI: Int, to newRSSI: Int) { events.append("signal \(oldRSSI) \(newRSSI)") }
     }
 
-    // MARK: - Signal Drop Detection Tests
+    private let manager = EventHookManager()
+    private let recorder = Recorder()
 
-    func testSignalDropDetection_NoChange() {
-        let oldRSSI = -50
-        let newRSSI = -50
-        let dropped = newRSSI < oldRSSI - 10
-        XCTAssertFalse(dropped, "No change should not trigger drop")
+    /// Waits for everything dispatched so far to be delivered: the manager's queue, then the main queue
+    private func deliverEvents() {
+        _ = manager.observerCount
+        let delivered = expectation(description: "Main queue drained")
+        DispatchQueue.main.async { delivered.fulfill() }
+        wait(for: [delivered], timeout: 5)
     }
 
-    func testSignalDropDetection_SmallChange() {
-        let oldRSSI = -50
-        let newRSSI = -55
-        let dropped = newRSSI < oldRSSI - 10
-        XCTAssertFalse(dropped, "Small change (5 dB) should not trigger drop")
+    private func events(from old: NetworkStatus?, to new: NetworkStatus) -> [String] {
+        manager.addObserver(recorder)
+        manager.notifyStatusChanged(from: old, to: new)
+        deliverEvents()
+        return recorder.events
     }
 
-    func testSignalDropDetection_SignificantDrop() {
-        let oldRSSI = -50
-        let newRSSI = -65
-        let dropped = newRSSI < oldRSSI - 10
-        XCTAssertTrue(dropped, "Significant drop (15 dB) should trigger drop")
+    // MARK: - Observers
+
+    func testAddAndRemoveObserver() {
+        XCTAssertEqual(manager.observerCount, 0)
+        manager.addObserver(recorder)
+        XCTAssertEqual(manager.observerCount, 1)
+        manager.removeObserver(recorder)
+        XCTAssertEqual(manager.observerCount, 0)
+
+        manager.notifyOutageStarted(layer: "dns", time: Date())
+        deliverEvents()
+        XCTAssertEqual(recorder.events, [])
     }
 
-    func testSignalDropDetection_ExactThreshold() {
-        let oldRSSI = -50
-        let newRSSI = -60
-        let dropped = newRSSI < oldRSSI - 10
-        XCTAssertFalse(dropped, "Exact threshold (10 dB) should not trigger drop")
+    func testOutageEventsAreDelivered() {
+        manager.addObserver(recorder)
+        manager.notifyOutageStarted(layer: "dns", time: Date())
+        manager.notifyOutageEnded(layer: "dns", duration: 3)
+        deliverEvents()
+        XCTAssertEqual(recorder.events, ["start dns", "end dns"])
     }
 
-    func testSignalDropDetection_JustOverThreshold() {
-        let oldRSSI = -50
-        let newRSSI = -61
-        let dropped = newRSSI < oldRSSI - 10
-        XCTAssertTrue(dropped, "Just over threshold (11 dB) should trigger drop")
+    // MARK: - Derived Events
+
+    func testQualityChange() {
+        let good = NetworkStatus.online.with { $0.overallQuality = .good }
+        let poor = NetworkStatus.online.with { $0.overallQuality = .poor }
+        XCTAssertEqual(events(from: good, to: good), [])
+        XCTAssertEqual(events(from: good, to: poor), ["quality good poor"])
     }
 
-    // MARK: - Outage Duration Tests
-
-    func testOutageDurationCalculation() {
-        let startTime = Date(timeIntervalSince1970: 1000)
-        let endTime = Date(timeIntervalSince1970: 1060)
-        let duration = endTime.timeIntervalSince(startTime)
-        XCTAssertEqual(duration, 60, accuracy: 0.1, "Duration should be 60 seconds")
+    func testFirstStatusIsNotAChange() {
+        XCTAssertEqual(events(from: nil, to: .online), [])
     }
 
-    func testOutageDurationCalculation_ShortOutage() {
-        let startTime = Date(timeIntervalSince1970: 1000)
-        let endTime = Date(timeIntervalSince1970: 1005)
-        let duration = endTime.timeIntervalSince(startTime)
-        XCTAssertEqual(duration, 5, accuracy: 0.1, "Short outage duration should be 5 seconds")
+    func testSignalDrop_OnlyBeyondThreshold() {
+        let start = NetworkStatus.onWiFi(.sample(rssi: -50))
+        let atThreshold = NetworkStatus.onWiFi(.sample(rssi: -50 - AppConstants.signalDropThreshold))
+        let beyond = NetworkStatus.onWiFi(.sample(rssi: -51 - AppConstants.signalDropThreshold))
+        XCTAssertEqual(events(from: start, to: atThreshold), [])
+        XCTAssertEqual(events(from: start, to: beyond), ["signal -50 -61"])
     }
 
-    func testOutageDurationCalculation_LongOutage() {
-        let startTime = Date(timeIntervalSince1970: 1000)
-        let endTime = Date(timeIntervalSince1970: 4600)
-        let duration = endTime.timeIntervalSince(startTime)
-        XCTAssertEqual(duration, 3600, accuracy: 0.1, "Long outage duration should be 1 hour")
+    func testHistoryStoreReportsTheLayerThatFailed() {
+        manager.addObserver(recorder)
+        let store = HistoryStore(path: ":memory:", preferences: { Preferences() }, hooks: manager)
+        store.recordStatus(NetworkStatus.online.with { $0.gatewayReachable = false })
+        store.recordStatus(.online)
+        _ = store.getRecentOutages()  // Waits for the writes
+        deliverEvents()
+        XCTAssertEqual(recorder.events, ["start gateway", "end gateway"])
     }
 
-    // MARK: - Layer Classification Tests
+    // MARK: - Scripts
 
-    func testErrorLayerClassification() {
-        let layers = ["interface", "gateway", "internet", "captive_portal", "dns", "http"]
-        XCTAssertEqual(layers.count, 6, "Should have 6 error layers")
-    }
+    func testScriptRunsWithArguments() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
 
-    func testLayerPriority() {
-        // Interface issues are most critical (no connection at all)
-        // Gateway issues are next (connected but can't reach router)
-        // Internet issues are next (router works but no internet)
-        // DNS/HTTP issues are least critical (internet works but some services don't)
+        let output = directory.appendingPathComponent("output")
+        let script = directory.appendingPathComponent("on-quality-change")
+        try "#!/bin/sh\necho \"$TOOCHEAPFI_HOOK $1 $2\" > '\(output.path).tmp' && mv '\(output.path).tmp' '\(output.path)'\n"
+            .write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
 
-        let layerPriority = [
-            "interface": 1,
-            "gateway": 2,
-            "internet": 3,
-            "captive_portal": 3,
-            "dns": 4,
-            "http": 5
-        ]
+        let runner = ScriptHookRunner(scriptsPath: directory, manager: manager)
+        manager.notifyQualityChanged(from: .good, to: .none)
 
-        XCTAssertEqual(layerPriority["interface"], 1, "Interface should be highest priority")
-        XCTAssertEqual(layerPriority["gateway"], 2, "Gateway should be second priority")
-        XCTAssertLessThan(layerPriority["interface"]!, layerPriority["dns"]!, "Interface issues more critical than DNS")
-    }
-
-    // MARK: - Script Hook Path Tests
-
-    func testScriptNames() {
-        let expectedScripts = [
-            "on-outage-start",
-            "on-outage-end",
-            "on-quality-change",
-            "on-speed-test",
-            "on-signal-drop"
-        ]
-
-        XCTAssertEqual(expectedScripts.count, 5, "Should have 5 hook scripts")
-        XCTAssertTrue(expectedScripts.contains("on-outage-start"), "Should have outage start hook")
-        XCTAssertTrue(expectedScripts.contains("on-outage-end"), "Should have outage end hook")
-    }
-
-    func testScriptArgumentFormat() {
-        // on-outage-start: [layer, timestamp]
-        let outageStartArgs = ["gateway", "2024-01-15T10:30:00Z"]
-        XCTAssertEqual(outageStartArgs.count, 2, "Outage start should have 2 args")
-
-        // on-outage-end: [layer, duration_seconds]
-        let outageEndArgs = ["recovered", "120"]
-        XCTAssertEqual(outageEndArgs.count, 2, "Outage end should have 2 args")
-
-        // on-speed-test: [speed_mbps, server]
-        let speedTestArgs = ["95", "Cloudflare"]
-        XCTAssertEqual(speedTestArgs.count, 2, "Speed test should have 2 args")
+        let finished = expectation(
+            for: NSPredicate { _, _ in FileManager.default.fileExists(atPath: output.path) },
+            evaluatedWith: nil
+        )
+        wait(for: [finished], timeout: 10)
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "on-quality-change good none\n")
+        withExtendedLifetime(runner) {}
     }
 }

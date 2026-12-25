@@ -30,6 +30,7 @@ app: build
 	@echo '  <key>CFBundleVersion</key><string>1.0.0</string>' >> TooCheapFi.app/Contents/Info.plist
 	@echo '  <key>LSMinimumSystemVersion</key><string>12.0</string>' >> TooCheapFi.app/Contents/Info.plist
 	@echo '  <key>LSUIElement</key><true/>' >> TooCheapFi.app/Contents/Info.plist
+	@echo '  <key>NSAppTransportSecurity</key><dict><key>NSExceptionDomains</key><dict><key>captive.apple.com</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>' >> TooCheapFi.app/Contents/Info.plist
 	@echo '  <key>NSHighResolutionCapable</key><true/>' >> TooCheapFi.app/Contents/Info.plist
 	@echo '  <key>NSPrincipalClass</key><string>NSApplication</string>' >> TooCheapFi.app/Contents/Info.plist
 	@echo '</dict>' >> TooCheapFi.app/Contents/Info.plist

@@ -9,7 +9,7 @@ on:
 jobs:
   lint:
     name: SwiftLint
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,24 +21,18 @@ jobs:
         run: swiftlint lint Sources/ --strict --reporter github-actions-logging
 
       - name: Lint Tests
-        run: swiftlint lint Tests/ --config Tests/.swiftlint.yml --reporter github-actions-logging
+        run: swiftlint lint Tests/ --config Tests/.swiftlint.yml --strict --reporter github-actions-logging
 
   build:
     name: Build & Test
-    needs: lint
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [macos-13, macos-14]
+        os: [macos-15, macos-26]
       fail-fast: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Swift
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: '5.9'
 
       - name: Build (Debug)
         run: swift build
@@ -100,6 +94,13 @@ jobs:
             exit 1
           fi
 
+      - name: Check App Bundle
+        run: |
+          make app
+          plutil -lint TooCheapFi.app/Contents/Info.plist
+          # The captive portal check needs plain HTTP, which macOS blocks in app bundles by default
+          grep -q '<key>captive.apple.com</key>' TooCheapFi.app/Contents/Info.plist
+
       - name: Check Version Flag
         run: .build/release/TooCheapFi --version
 
@@ -108,14 +109,14 @@ jobs:
 
       - name: Archive Release Binary
         uses: actions/upload-artifact@v4
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         with:
           name: TooCheapFi-macos
           path: .build/release/TooCheapFi
 
       - name: Upload Coverage
         uses: codecov/codecov-action@v4
-        if: matrix.os == 'macos-14'
+        if: matrix.os == 'macos-15'
         with:
           files: coverage.lcov
           fail_ci_if_error: false
@@ -123,17 +124,12 @@ jobs:
 
   release:
     name: Release
-    needs: build
-    runs-on: macos-14
+    needs: [lint, build]
+    runs-on: macos-15
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Swift
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: '5.9'
 
       - name: Build Universal Binary
         run: |
@@ -167,6 +163,7 @@ jobs:
             <key>CFBundleVersion</key><string>${{ github.ref_name }}</string>
             <key>LSMinimumSystemVersion</key><string>12.0</string>
             <key>LSUIElement</key><true/>
+            <key>NSAppTransportSecurity</key><dict><key>NSExceptionDomains</key><dict><key>captive.apple.com</key><dict><key>NSExceptionAllowsInsecureHTTPLoads</key><true/></dict></dict></dict>
             <key>NSHighResolutionCapable</key><true/>
             <key>NSPrincipalClass</key><string>NSApplication</string>
           </dict>

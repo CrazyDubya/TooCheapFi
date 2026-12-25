@@ -148,11 +148,25 @@ Preferences are stored in `~/Library/Application Support/TooCheapFi/config.json`
   "ispTestTargets": ["8.8.8.8", "1.1.1.1", "208.67.222.222"],
   "dnsTestDomains": ["apple.com", "cloudflare.com", "microsoft.com"],
   "notificationsEnabled": true,
+  "notifyOnOutage": true,
+  "notifyOnRestore": true,
+  "notifyOnSignalDrop": false,
+  "outageThresholdSeconds": 10,
   "historyEnabled": true,
   "historyRetentionDays": 30,
-  "speedTestSizeMB": 10
+  "speedTestSizeMB": 10,
+  "showLatencyInMenuBar": false,
+  "compactMode": false
 }
 ```
+
+Any setting left out of the file keeps its default. Edits take effect the next time the app starts.
+
+- `outageThresholdSeconds`: how long the connection must be down before you are notified
+- `showLatencyInMenuBar`: shows the internet latency next to the menu bar icon
+- `compactMode`: hides Wi-Fi details, statistics, channel analysis and recommendations from the menu
+
+Notifications need the app bundle (`make app`). They are unavailable when the bare executable is run.
 
 Access via menu: **Settings > Open Config File...**
 
@@ -183,7 +197,7 @@ TooCheapFi supports event hooks for automation and integration.
 
 ### Shell Script Hooks
 
-Create executable scripts in `~/.config/toocheapfi/hooks/`:
+Create executable scripts in `~/Library/Application Support/TooCheapFi/hooks/`:
 
 | Script Name | Arguments | Description |
 |-------------|-----------|-------------|
@@ -193,7 +207,7 @@ Create executable scripts in `~/.config/toocheapfi/hooks/`:
 | `on-speed-test` | `[speed_mbps] [server]` | Called after speed test |
 | `on-signal-drop` | `[old_rssi] [new_rssi]` | Called on significant signal drop |
 
-**Example hook script** (`~/.config/toocheapfi/hooks/on-outage-start`):
+**Example hook script** (`~/Library/Application Support/TooCheapFi/hooks/on-outage-start`):
 
 ```bash
 #!/bin/bash
@@ -206,7 +220,7 @@ curl -X POST "https://your-webhook.example/notify" \
   -d "message=Network outage: $LAYER layer down"
 ```
 
-Make scripts executable: `chmod +x ~/.config/toocheapfi/hooks/on-outage-start`
+Make scripts executable: `chmod +x ~/Library/Application\ Support/TooCheapFi/hooks/on-outage-start`
 
 ### Swift Observer API
 
@@ -248,16 +262,22 @@ TooCheapFi/
 ├── Formula/
 │   └── toocheapfi.rb             # Homebrew formula
 ├── Sources/
-│   ├── main.swift                # App entry point and menu bar UI
+│   ├── App/                      # The executable; everything else is TooCheapFiCore
+│   │   ├── TooCheapFiApp.swift   # App entry point
+│   │   └── StatusMenuBuilder.swift # Menu bar UI
 │   ├── AppConstants.swift        # Centralized app constants
 │   ├── Utilities.swift           # Shared utility functions
 │   ├── NetworkMonitor.swift      # Main monitoring coordinator
 │   ├── NetworkStatus.swift       # Status data models
+│   ├── WiFiModels.swift          # Wi-Fi data models
+│   ├── InterfaceDetector.swift   # Active network interface detection
 │   ├── NetworkUtilities.swift    # Low-level ping/TCP/DNS utilities
 │   ├── ConnectivityChecker.swift # Multi-layer connectivity tests
-│   ├── WiFiAnalyzer.swift        # Wi-Fi info and channel analysis
+│   ├── WiFiAnalyzer.swift        # Wi-Fi info and scanning (CoreWLAN)
+│   ├── ChannelAnalyzer.swift     # Channel congestion and recommendations
 │   ├── IssueAnalyzer.swift       # Issue detection and quality scoring
-│   ├── NotificationManager.swift # macOS notifications
+│   ├── NotificationPolicy.swift  # Decides when to notify
+│   ├── NotificationManager.swift # Delivers macOS notifications
 │   ├── Preferences.swift         # User configuration with validation
 │   ├── HistoryStore.swift        # SQLite history logging
 │   ├── EventHooks.swift          # Event observer system and script hooks
@@ -273,7 +293,11 @@ TooCheapFi/
 │   ├── EventHooksTests.swift
 │   ├── HistoryStoreTests.swift
 │   ├── ConnectivityCheckerTests.swift
-│   ├── WiFiAnalyzerTests.swift   # WiFi analysis tests (v1.3)
+│   ├── ChannelAnalyzerTests.swift
+│   ├── NetworkMonitorTests.swift
+│   ├── NetworkUtilitiesTests.swift
+│   ├── NotificationPolicyTests.swift
+│   ├── TestSupport.swift         # Mocks and sample data
 │   ├── UtilitiesTests.swift      # Shared utilities tests (v1.3)
 │   ├── AppConstantsTests.swift   # Constants tests (v1.3)
 │   └── LoggerTests.swift         # Logger tests (v1.3)
@@ -309,7 +333,19 @@ TooCheapFi/
 
 ## Version History
 
-### v1.4.0 (Current)
+### v1.6.0 (Current)
+- **Library**: `TooCheapFiCore` has a public API
+- **Fixed**: The project builds again; it had not since the v1.5 library split
+- **Fixed**: History text could be corrupted, as SQLite read strings after they were freed
+- **Fixed**: Shell script hooks were never run, and `on-outage-end` did not receive the layer
+- **Fixed**: A `config.json` with missing settings was discarded and overwritten with defaults
+- **Fixed**: Login pages of public networks are found from the app bundle, and open from the notification
+- **Fixed**: Crash when run outside an app bundle
+- **Settings**: `notifyOnOutage`, `notifyOnRestore`, `notifyOnSignalDrop`, `outageThresholdSeconds`,
+  `showLatencyInMenuBar`, `compactMode`, `rssiExcellent`, `rssiGood` and `speedSlow` now take effect
+- **Tests**: Tests exercise the production code
+
+### v1.4.0
 - **Error Handling**: Detailed SQLite errors with `sqlite3_errmsg()` throughout HistoryStore
 - **Performance**: Reusable URLSession for speed tests, streaming CSV export
 - **Architecture**: Protocol abstractions (`NetworkProvider`, `TimeProvider`) for testability

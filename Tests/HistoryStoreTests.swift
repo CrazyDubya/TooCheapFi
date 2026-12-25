@@ -1,279 +1,173 @@
 import XCTest
 @testable import TooCheapFiCore
 
-/// Tests for the history store database operations
+/// Runs against a real SQLite database in a temporary directory
 final class HistoryStoreTests: XCTestCase {
+    private var directory = FileManager.default.temporaryDirectory
+    private var preferences = Preferences()
 
-    // MARK: - Database Schema Tests
-
-    func testDatabaseTables() {
-        let expectedTables = ["events", "outages", "speed_tests"]
-        XCTAssertEqual(expectedTables.count, 3, "Should have 3 database tables")
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        preferences = Preferences()
     }
 
-    func testEventsTableColumns() {
-        let columns = [
-            "id", "timestamp", "interface_type", "wifi_connected",
-            "gateway_reachable", "internet_reachable", "dns_working",
-            "http_working", "captive_portal", "rssi", "snr",
-            "latency_ms", "quality_score", "error_layer"
-        ]
-        XCTAssertEqual(columns.count, 14, "Events table should have 14 columns")
+    override func tearDownWithError() throws {
+        try FileManager.default.removeItem(at: directory)
+        try super.tearDownWithError()
     }
 
-    func testOutagesTableColumns() {
-        let columns = [
-            "id", "start_time", "end_time", "duration_seconds",
-            "affected_layer", "cause", "resolved"
-        ]
-        XCTAssertEqual(columns.count, 7, "Outages table should have 7 columns")
+    private func makeStore() -> HistoryStore {
+        HistoryStore(
+            path: directory.appendingPathComponent("history.db").path,
+            preferences: { self.preferences },
+            hooks: EventHookManager()
+        )
     }
 
-    func testSpeedTestsTableColumns() {
-        let columns = [
-            "id", "timestamp", "download_speed", "upload_speed", "server"
-        ]
-        XCTAssertEqual(columns.count, 5, "Speed tests table should have 5 columns")
-    }
-
-    // MARK: - Error Layer Detection Tests
-
-    func testErrorLayerDetection_NoInterface() {
-        // Simulating determineErrorLayer logic
-        let interfaceType = "none"
-        let gatewayReachable = false
-        let internetReachable = false
-
-        let errorLayer: String?
-        if interfaceType == "none" {
-            errorLayer = "interface"
-        } else if !gatewayReachable {
-            errorLayer = "gateway"
-        } else if !internetReachable {
-            errorLayer = "internet"
-        } else {
-            errorLayer = nil
+    private var gatewayDown: NetworkStatus {
+        NetworkStatus.online.with {
+            $0.gatewayReachable = false
+            $0.issues = [NetworkIssue(
+                severity: .critical,
+                title: "Router",
+                description: "Cannot reach \"router\" at 192.168.1.1 – check the power",
+                category: .connectivity
+            )]
         }
-
-        XCTAssertEqual(errorLayer, "interface", "No interface should return 'interface' error layer")
     }
 
-    func testErrorLayerDetection_GatewayUnreachable() {
-        let interfaceType = "wifi"
-        let gatewayReachable = false
-        let internetReachable = false
+    // MARK: - Error Layer
 
-        let errorLayer: String?
-        if interfaceType == "none" {
-            errorLayer = "interface"
-        } else if !gatewayReachable {
-            errorLayer = "gateway"
-        } else if !internetReachable {
-            errorLayer = "internet"
-        } else {
-            errorLayer = nil
+    func testErrorLayer_ReportsLowestFailingLayer() {
+        var status = NetworkStatus.unknown
+        status.captivePortalDetected = true
+        XCTAssertEqual(HistoryStore.errorLayer(for: status), "interface")
+        status.interfaceType = .wifi
+        XCTAssertEqual(HistoryStore.errorLayer(for: status), "gateway")
+        status.gatewayReachable = true
+        XCTAssertEqual(HistoryStore.errorLayer(for: status), "internet")
+        status.internetReachable = true
+        XCTAssertEqual(HistoryStore.errorLayer(for: status), "captive_portal")
+        status.captivePortalDetected = false
+        XCTAssertEqual(HistoryStore.errorLayer(for: status), "dns")
+        status.dnsWorking = true
+        XCTAssertEqual(HistoryStore.errorLayer(for: status), "http")
+        status.httpWorking = true
+        XCTAssertNil(HistoryStore.errorLayer(for: status))
+    }
+
+    // MARK: - Uptime
+
+    func testUptime_NoDataIsFullUptime() {
+        XCTAssertEqual(makeStore().getUptimePercentage(), 100)
+    }
+
+    func testUptime_CountsFailedChecks() {
+        let store = makeStore()
+        for status in [NetworkStatus.online, .online, .online, gatewayDown] {
+            store.recordStatus(status)
         }
-
-        XCTAssertEqual(errorLayer, "gateway", "Unreachable gateway should return 'gateway' error layer")
+        XCTAssertEqual(store.getUptimePercentage(), 75, accuracy: 0.01)
     }
 
-    func testErrorLayerDetection_NoInternet() {
-        let interfaceType = "wifi"
-        let gatewayReachable = true
-        let internetReachable = false
-        let captivePortal = false
-        let dnsWorking = true
+    func testHistoryDisabled_RecordsNothing() {
+        preferences.historyEnabled = false
+        let store = makeStore()
+        store.recordStatus(gatewayDown)
+        XCTAssertEqual(store.getUptimePercentage(), 100)
+        XCTAssertTrue(store.getRecentOutages().isEmpty)
+    }
 
-        let errorLayer: String?
-        if interfaceType == "none" {
-            errorLayer = "interface"
-        } else if !gatewayReachable {
-            errorLayer = "gateway"
-        } else if !internetReachable {
-            errorLayer = "internet"
-        } else if captivePortal {
-            errorLayer = "captive_portal"
-        } else if !dnsWorking {
-            errorLayer = "dns"
-        } else {
-            errorLayer = nil
+    // MARK: - Outages
+
+    func testOutage_StaysOpenUntilRecovery() throws {
+        let store = makeStore()
+        store.recordStatus(gatewayDown)
+        store.recordStatus(gatewayDown)
+
+        let open = store.getRecentOutages()
+        XCTAssertEqual(open.count, 1, "An ongoing outage should be recorded once")
+        let outage = try XCTUnwrap(open.first)
+        XCTAssertFalse(outage.resolved)
+        XCTAssertNil(outage.endTime)
+        XCTAssertNil(outage.durationSeconds)
+
+        store.recordStatus(.online)
+        let closed = try XCTUnwrap(store.getRecentOutages().first)
+        XCTAssertTrue(closed.resolved)
+        XCTAssertNotNil(closed.endTime)
+        XCTAssertNotNil(closed.durationSeconds)
+    }
+
+    func testOutage_NewestFirstAndLimited() {
+        let store = makeStore()
+        let dnsDown = NetworkStatus.online.with { $0.dnsWorking = false }
+        for status in [gatewayDown, .online, dnsDown, .online] {
+            store.recordStatus(status)
         }
-
-        XCTAssertEqual(errorLayer, "internet", "No internet should return 'internet' error layer")
+        XCTAssertEqual(store.getRecentOutages().map { $0.affectedLayer }, ["dns", "gateway"])
+        XCTAssertEqual(store.getRecentOutages(limit: 1).map { $0.affectedLayer }, ["dns"])
     }
 
-    func testErrorLayerDetection_CaptivePortal() {
-        let interfaceType = "wifi"
-        let gatewayReachable = true
-        let internetReachable = true
-        let captivePortal = true
-
-        let errorLayer: String?
-        if interfaceType == "none" {
-            errorLayer = "interface"
-        } else if !gatewayReachable {
-            errorLayer = "gateway"
-        } else if !internetReachable {
-            errorLayer = "internet"
-        } else if captivePortal {
-            errorLayer = "captive_portal"
-        } else {
-            errorLayer = nil
+    /// Guards against SQLite reading bound strings after Swift has freed them
+    func testStoredTextIsIntact() {
+        let store = makeStore()
+        for _ in 0..<50 {
+            store.recordStatus(gatewayDown)
+            store.recordStatus(.online)
         }
-
-        XCTAssertEqual(errorLayer, "captive_portal", "Captive portal should return 'captive_portal' error layer")
+        let outages = store.getRecentOutages(limit: 100)
+        XCTAssertEqual(outages.count, 50)
+        XCTAssertEqual(Set(outages.map { $0.affectedLayer }), ["gateway"])
+        XCTAssertEqual(Set(outages.map { $0.cause }), [gatewayDown.issues.first?.description])
     }
 
-    func testErrorLayerDetection_DNSFailure() {
-        let interfaceType = "wifi"
-        let gatewayReachable = true
-        let internetReachable = true
-        let captivePortal = false
-        let dnsWorking = false
-        let httpWorking = true
-
-        let errorLayer: String?
-        if interfaceType == "none" {
-            errorLayer = "interface"
-        } else if !gatewayReachable {
-            errorLayer = "gateway"
-        } else if !internetReachable {
-            errorLayer = "internet"
-        } else if captivePortal {
-            errorLayer = "captive_portal"
-        } else if !dnsWorking {
-            errorLayer = "dns"
-        } else if !httpWorking {
-            errorLayer = "http"
-        } else {
-            errorLayer = nil
+    func testHistorySurvivesReopening() {
+        autoreleasepool {
+            let store = makeStore()
+            store.recordStatus(gatewayDown)
+            store.recordStatus(.online)
+            XCTAssertEqual(store.getRecentOutages().count, 1)
         }
-
-        XCTAssertEqual(errorLayer, "dns", "DNS failure should return 'dns' error layer")
+        XCTAssertEqual(makeStore().getRecentOutages().count, 1)
     }
 
-    func testErrorLayerDetection_AllWorking() {
-        let interfaceType = "wifi"
-        let gatewayReachable = true
-        let internetReachable = true
-        let captivePortal = false
-        let dnsWorking = true
-        let httpWorking = true
+    // MARK: - Export
 
-        let errorLayer: String?
-        if interfaceType == "none" {
-            errorLayer = "interface"
-        } else if !gatewayReachable {
-            errorLayer = "gateway"
-        } else if !internetReachable {
-            errorLayer = "internet"
-        } else if captivePortal {
-            errorLayer = "captive_portal"
-        } else if !dnsWorking {
-            errorLayer = "dns"
-        } else if !httpWorking {
-            errorLayer = "http"
-        } else {
-            errorLayer = nil
-        }
+    func testEventsCSV() {
+        let store = makeStore()
+        store.recordStatus(NetworkStatus.onWiFi(.sample(rssi: -50, noise: -90)).with {
+            $0.internetLatency = 12.5
+            $0.qualityScore = 95
+        })
+        store.recordStatus(gatewayDown)
 
-        XCTAssertNil(errorLayer, "All working should return nil error layer")
+        let lines = store.exportToCSV().split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.count, 3)
+        XCTAssertEqual(lines[0], "Timestamp,Interface,Gateway,Internet,DNS,HTTP,RSSI,SNR,Latency,Quality,Error")
+        XCTAssertTrue(lines[1].hasSuffix(",Ethernet,0,1,1,1,0,0,0.0,0,gateway"), lines[1])
+        XCTAssertTrue(lines[2].hasSuffix(",Wi-Fi,1,1,1,1,-50,40,12.5,95,"), lines[2])
     }
 
-    // MARK: - Outage Tracking Tests
+    func testStreamedExportMatchesExport() throws {
+        let store = makeStore()
+        store.recordStatus(.online)
+        store.recordStatus(gatewayDown)
 
-    func testOutageTracking_StartCondition() {
-        // Outage starts when errorLayer is not nil and no current outage
-        let errorLayer: String? = "gateway"
-        let currentOutageId: Int64? = nil
-
-        let shouldStartOutage = errorLayer != nil && currentOutageId == nil
-        XCTAssertTrue(shouldStartOutage, "Should start outage when error detected and no current outage")
+        let url = directory.appendingPathComponent("export.csv")
+        try store.streamExportToCSV(to: url)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), store.exportToCSV())
     }
 
-    func testOutageTracking_EndCondition() {
-        // Outage ends when errorLayer is nil and there is a current outage
-        let errorLayer: String? = nil
-        let currentOutageId: Int64? = 123
+    func testOutagesCSV_EscapesQuotes() {
+        let store = makeStore()
+        store.recordStatus(gatewayDown)
 
-        let shouldEndOutage = errorLayer == nil && currentOutageId != nil
-        XCTAssertTrue(shouldEndOutage, "Should end outage when error cleared and current outage exists")
-    }
-
-    func testOutageTracking_ContinueCondition() {
-        // Outage continues when errorLayer exists and there's already an outage
-        let errorLayer: String? = "gateway"
-        let currentOutageId: Int64? = 123
-
-        let shouldStartOutage = errorLayer != nil && currentOutageId == nil
-        let shouldEndOutage = errorLayer == nil && currentOutageId != nil
-
-        XCTAssertFalse(shouldStartOutage, "Should not start new outage when one exists")
-        XCTAssertFalse(shouldEndOutage, "Should not end outage when error persists")
-    }
-
-    // MARK: - Uptime Calculation Tests
-
-    func testUptimePercentageCalculation_AllUp() {
-        let total = 100
-        let up = 100
-        let uptime = Double(up) / Double(total) * 100
-        XCTAssertEqual(uptime, 100, accuracy: 0.01, "100% uptime when all checks pass")
-    }
-
-    func testUptimePercentageCalculation_HalfUp() {
-        let total = 100
-        let up = 50
-        let uptime = Double(up) / Double(total) * 100
-        XCTAssertEqual(uptime, 50, accuracy: 0.01, "50% uptime when half checks fail")
-    }
-
-    func testUptimePercentageCalculation_NoneUp() {
-        let total = 100
-        let up = 0
-        let uptime = Double(up) / Double(total) * 100
-        XCTAssertEqual(uptime, 0, accuracy: 0.01, "0% uptime when all checks fail")
-    }
-
-    func testUptimePercentageCalculation_NoData() {
-        let total = 0
-        let defaultUptime: Double = 100  // Default when no data
-
-        let uptime: Double
-        if total > 0 {
-            uptime = 0
-        } else {
-            uptime = defaultUptime
-        }
-
-        XCTAssertEqual(uptime, 100, "Should return 100% when no data available")
-    }
-
-    // MARK: - CSV Export Format Tests
-
-    func testEventsCSVHeader() {
-        let expectedHeader = "Timestamp,Interface,Gateway,Internet,DNS,HTTP,RSSI,SNR,Latency,Quality,Error"
-        let columns = expectedHeader.split(separator: ",")
-        XCTAssertEqual(columns.count, 11, "Events CSV should have 11 columns")
-    }
-
-    func testOutagesCSVHeader() {
-        let expectedHeader = "Start Time,End Time,Duration (s),Affected Layer,Cause,Resolved"
-        let columns = expectedHeader.split(separator: ",")
-        XCTAssertEqual(columns.count, 6, "Outages CSV should have 6 columns")
-    }
-
-    // MARK: - Data Retention Tests
-
-    func testRetentionDaysParameter() {
-        let retentionDays = 30
-        let daysParam = "-\(retentionDays) days"
-        XCTAssertEqual(daysParam, "-30 days", "Days parameter should be formatted correctly")
-    }
-
-    func testHoursParameter() {
-        let hours = 24
-        let hoursParam = "-\(hours)"
-        XCTAssertEqual(hoursParam, "-24", "Hours parameter should be formatted correctly")
+        let lines = store.exportOutagesToCSV().split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines[0], "Start Time,End Time,Duration (s),Affected Layer,Cause,Resolved")
+        let expected = #","ongoing",ongoing,gateway,"Cannot reach ""router"" at 192.168.1.1 – check the power",no"#
+        XCTAssertTrue(lines[1].hasSuffix(expected), lines[1])
     }
 }

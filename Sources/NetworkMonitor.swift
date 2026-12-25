@@ -1,22 +1,22 @@
 import Foundation
-import SystemConfiguration
 import Network
-import CoreWLAN
 
 /// Main network monitoring coordinator
 /// Delegates to specialized modules for specific checks
 public class NetworkMonitor {
     public var onStatusChange: ((NetworkStatus) -> Void)?
     @ThreadSafe public private(set) var currentStatus: NetworkStatus = .unknown
-    @ThreadSafe private var previousStatus: NetworkStatus?
+    private var hasCheckedStatus = false  // Main queue only
     private var timer: Timer?
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.toocheapfi.networkmonitor")
 
     // Specialized analyzers
     private let connectivityChecker = ConnectivityChecker()
+    private let interfaceDetector = InterfaceDetector()
     private let wifiAnalyzer = WiFiAnalyzer()
     private let issueAnalyzer = IssueAnalyzer()
+    private let timeProvider: TimeProvider
 
     // Speed test state (thread-safe)
     @ThreadSafe private var lastSpeedTest: SpeedTestResult = .notRun
@@ -35,7 +35,9 @@ public class NetworkMonitor {
         return URLSession(configuration: config)
     }()
 
-    public init() {}
+    public init(timeProvider: TimeProvider = SystemTimeProvider()) {
+        self.timeProvider = timeProvider
+    }
 
     deinit {
         stopMonitoring()
@@ -43,7 +45,7 @@ public class NetworkMonitor {
 
     private var speedTestURL: String {
         let bytes = Preferences.shared.speedTestSizeMB * 1_000_000
-        return "https://speed.cloudflare.com/__down?bytes=\(bytes)"
+        return "\(AppConstants.speedTestBaseURL)\(bytes)"
     }
 
     // MARK: - Lifecycle
@@ -75,7 +77,7 @@ public class NetworkMonitor {
     /// Pauses monitoring for the specified number of minutes
     public func pauseMonitoring(minutes: Int) {
         isPaused = true
-        pauseEndTime = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        pauseEndTime = timeProvider.now.addingTimeInterval(TimeInterval(minutes * 60))
         logInfo("Monitoring paused for \(minutes) minutes")
     }
 
@@ -90,14 +92,14 @@ public class NetworkMonitor {
     /// Returns the remaining pause time in seconds, or nil if not paused
     public var remainingPauseTime: TimeInterval? {
         guard isPaused, let endTime = pauseEndTime else { return nil }
-        let remaining = endTime.timeIntervalSinceNow
+        let remaining = endTime.timeIntervalSince(timeProvider.now)
         return remaining > 0 ? remaining : nil
     }
 
     /// Checks if pause has expired and auto-resumes if needed
     private func checkPauseExpiry() {
         guard isPaused else { return }
-        if let endTime = pauseEndTime, Date() >= endTime {
+        if let endTime = pauseEndTime, timeProvider.now >= endTime {
             logInfo("Pause expired, auto-resuming")
             isPaused = false
             pauseEndTime = nil
@@ -115,81 +117,26 @@ public class NetworkMonitor {
             logDebug("Status check skipped (monitoring paused)")
             return
         }
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-
-            var status = NetworkStatus.unknown
-
-            // Layer 1: Check interface
-            let interfaceResult = self.checkInterface()
-            status.interfaceType = interfaceResult.type
-            status.interfaceName = interfaceResult.name
-            status.localIP = interfaceResult.localIP
-            status.hasIPv6 = interfaceResult.hasIPv6
-
-            // Layer 1.5: Wi-Fi details
-            if interfaceResult.type == .wifi {
-                status.wifiInfo = self.wifiAnalyzer.getWiFiInfo()
-            }
-
-            // Layer 2: Gateway
-            let gatewayResult = self.connectivityChecker.checkGateway()
-            status.gatewayReachable = gatewayResult.reachable
-            status.gatewayIP = gatewayResult.gatewayIP
-            status.gatewayLatency = gatewayResult.latency
-
-            // Layer 3: Internet
-            let internetResult = self.connectivityChecker.checkInternet()
-            status.internetReachable = internetResult.reachable
-            status.internetLatency = internetResult.latency
-            status.testedTargets = internetResult.testedTargets
-
-            // Layer 4: DNS
-            let dnsResult = self.connectivityChecker.checkDNS()
-            status.dnsWorking = dnsResult.working
-            status.dnsLatency = dnsResult.latency
-            status.testedDomains = dnsResult.testedDomains
-
-            // Layer 5: HTTP / Captive portal
-            let httpResult = self.connectivityChecker.checkHTTP()
-            status.httpWorking = httpResult.httpWorking
-            status.captivePortalDetected = httpResult.captivePortalDetected
-            status.captivePortalURL = httpResult.captivePortalURL
-
-            // Wi-Fi channel analysis
-            if interfaceResult.type == .wifi {
-                let channelResult = self.wifiAnalyzer.analyzeChannels()
-                status.neighboringNetworks = channelResult.neighbors
-                status.channelAnalysis = channelResult.analysis2GHz
-                status.recommendedChannel = channelResult.recommended2GHz
-                status.channelAnalysis5GHz = channelResult.analysis5GHz
-                status.recommendedChannel5GHz = channelResult.recommended5GHz
-            }
-
-            // Speed test result
-            status.speedTest = self.lastSpeedTest
-
-            // Issue analysis and quality scoring
-            let analysisResult = self.issueAnalyzer.analyze(status)
-            status.issues = analysisResult.issues
-            status.recommendations = analysisResult.recommendations
-            status.qualityScore = analysisResult.qualityScore
-            status.overallQuality = analysisResult.overallQuality
-
+            let status = self.collectStatus()
             DispatchQueue.main.async {
-                let oldStatus = self.previousStatus
-
-                NotificationManager.shared.handleStatusChange(from: oldStatus, to: status)
-                HistoryStore.shared.recordStatus(status)
-
-                // Fire event hooks
-                EventHookManager.shared.notifyStatusChanged(from: oldStatus, to: status)
-
-                self.previousStatus = self.currentStatus
-                self.currentStatus = status
-                self.onStatusChange?(status)
+                self.publish(status)
             }
         }
+    }
+
+    /// Makes a completed check the current status and tells everyone interested
+    private func publish(_ status: NetworkStatus) {
+        let oldStatus = hasCheckedStatus ? currentStatus : nil
+        hasCheckedStatus = true
+        currentStatus = status
+
+        NotificationManager.shared.handleStatusChange(from: oldStatus, to: status)
+        HistoryStore.shared.recordStatus(status)
+        EventHookManager.shared.notifyStatusChanged(from: oldStatus, to: status)
+        onStatusChange?(status)
     }
 
     // MARK: - Speed Test
@@ -201,163 +148,120 @@ public class NetworkMonitor {
         }
 
         speedTestInProgress = true
-        lastSpeedTest = SpeedTestResult(
-            downloadSpeed: nil,
-            uploadSpeed: nil,
-            testTime: Date(),
-            testServer: "Cloudflare",
-            status: .running
-        )
-
-        DispatchQueue.main.async {
-            var status = self.currentStatus
-            status.speedTest = self.lastSpeedTest
-            self.onStatusChange?(status)
-        }
+        updateSpeedTest(speed: nil, status: .running)
 
         guard let url = URL(string: speedTestURL) else {
             logError("Speed test failed: Invalid URL - \(speedTestURL)")
-            lastSpeedTest.status = .failed
-            speedTestInProgress = false
-            completion(lastSpeedTest)
+            finishSpeedTest(speed: nil, completion: completion)
             return
         }
 
         let startTime = CFAbsoluteTimeGetCurrent()
-
         speedTestSession.dataTask(with: url) { [weak self] data, _, error in
             guard let self = self else { return }
 
-            defer {
-                self.speedTestInProgress = false
-            }
-
-            if let error = error {
-                logError("Speed test failed: \(error.localizedDescription)")
-                self.lastSpeedTest.status = .failed
-                completion(self.lastSpeedTest)
-                return
-            }
-
-            guard let data = data else {
-                logError("Speed test failed: No data received")
-                self.lastSpeedTest.status = .failed
-                completion(self.lastSpeedTest)
+            guard let data = data, error == nil else {
+                logError("Speed test failed: \(error?.localizedDescription ?? "No data received")")
+                self.finishSpeedTest(speed: nil, completion: completion)
                 return
             }
 
             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-            let bytesDownloaded = Double(data.count)
-            let megabits = (bytesDownloaded * 8) / 1_000_000
-            let speedMbps = megabits / elapsed
-
-            self.lastSpeedTest = SpeedTestResult(
-                downloadSpeed: speedMbps,
-                uploadSpeed: nil,
-                testTime: Date(),
-                testServer: "Cloudflare",
-                status: .completed
-            )
-
-            HistoryStore.shared.recordSpeedTest(self.lastSpeedTest)
-
-            // Fire event hook
-            EventHookManager.shared.notifySpeedTestCompleted(result: self.lastSpeedTest)
-
-            DispatchQueue.main.async {
-                var status = self.currentStatus
-                status.speedTest = self.lastSpeedTest
-                self.currentStatus = status
-                self.onStatusChange?(status)
-            }
-
-            completion(self.lastSpeedTest)
+            let megabits = Double(data.count) * 8 / 1_000_000
+            self.finishSpeedTest(speed: megabits / elapsed, completion: completion)
         }.resume()
     }
 
-    // MARK: - Interface Detection
+    private func finishSpeedTest(speed: Double?, completion: (SpeedTestResult) -> Void) {
+        updateSpeedTest(speed: speed, status: speed == nil ? .failed : .completed)
+        speedTestInProgress = false
 
-    private struct InterfaceResult {
-        let type: InterfaceType
-        let name: String?
-        let localIP: String?
-        let hasIPv6: Bool
+        if speed != nil {
+            HistoryStore.shared.recordSpeedTest(lastSpeedTest)
+            EventHookManager.shared.notifySpeedTestCompleted(result: lastSpeedTest)
+        }
+        completion(lastSpeedTest)
     }
 
-    private func checkInterface() -> InterfaceResult {
-        var interfaceType: InterfaceType = .none
-        var interfaceName: String?
-        var localIP: String?
-        var hasIPv6 = false
+    private func updateSpeedTest(speed: Double?, status: SpeedTestResult.SpeedTestStatus) {
+        let result = SpeedTestResult(
+            downloadSpeed: speed,
+            uploadSpeed: nil,
+            testTime: Date(),
+            testServer: "Cloudflare",
+            status: status
+        )
+        lastSpeedTest = result
 
-        // Check Wi-Fi using CoreWLAN
-        if let wifiClient = CWWiFiClient.shared().interface(),
-           wifiClient.ssid() != nil {
-            interfaceType = .wifi
-            interfaceName = wifiClient.interfaceName
+        DispatchQueue.main.async {
+            self.currentStatus.speedTest = result
+            self.onStatusChange?(self.currentStatus)
         }
+    }
+}
 
-        // Get IP addresses
-        var addrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrs) == 0 else {
-            return InterfaceResult(type: .none, name: nil, localIP: nil, hasIPv6: false)
+// MARK: - Status Collection
+
+private extension NetworkMonitor {
+    /// Runs every check. Blocks until they finish, so must not be called on the main queue.
+    func collectStatus() -> NetworkStatus {
+        var status = NetworkStatus.unknown
+        checkInterface(&status)
+        checkConnectivity(&status)
+        if status.interfaceType == .wifi {
+            checkChannels(&status)
         }
-        defer { freeifaddrs(addrs) }
+        status.speedTest = lastSpeedTest
 
-        var ptr = addrs
-        while ptr != nil {
-            defer { ptr = ptr?.pointee.ifa_next }
-
-            guard let interface = ptr?.pointee else { continue }
-            let name = String(cString: interface.ifa_name)
-
-            if name == "lo0" { continue }
-
-            let flags = Int32(interface.ifa_flags)
-            guard (flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING) else { continue }
-
-            let family = interface.ifa_addr?.pointee.sa_family
-
-            if family == UInt8(AF_INET) {
-                var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                if getnameinfo(
-                    interface.ifa_addr,
-                    socklen_t(interface.ifa_addr.pointee.sa_len),
-                    &hostname,
-                    socklen_t(hostname.count),
-                    nil,
-                    socklen_t(0),
-                    NI_NUMERICHOST
-                ) == 0 {
-                    let address = String(cString: hostname)
-
-                    if address.hasPrefix("169.254.") { continue }
-
-                    if localIP == nil {
-                        localIP = address
-                    }
-
-                    if interfaceType == .none {
-                        (interfaceType, interfaceName) = classifyInterface(name)
-                    }
-                }
-            } else if family == UInt8(AF_INET6) {
-                hasIPv6 = true
-            }
-        }
-
-        return InterfaceResult(type: interfaceType, name: interfaceName, localIP: localIP, hasIPv6: hasIPv6)
+        let analysis = issueAnalyzer.analyze(status)
+        status.issues = analysis.issues
+        status.recommendations = analysis.recommendations
+        status.qualityScore = analysis.qualityScore
+        status.overallQuality = analysis.overallQuality
+        return status
     }
 
-    private func classifyInterface(_ name: String) -> (InterfaceType, String) {
-        if name.hasPrefix("en") {
-            return (.ethernet, name)
-        } else if name.hasPrefix("utun") || name.hasPrefix("ipsec") {
-            return (.vpn, name)
-        } else if name.hasPrefix("pdp_ip") {
-            return (.cellular, name)
-        } else {
-            return (.other, name)
+    /// Layer 1: network interface and Wi-Fi details
+    func checkInterface(_ status: inout NetworkStatus) {
+        let interface = interfaceDetector.detect()
+        status.interfaceType = interface.type
+        status.interfaceName = interface.name
+        status.localIP = interface.localIP
+        status.hasIPv6 = interface.hasIPv6
+        if interface.type == .wifi {
+            status.wifiInfo = wifiAnalyzer.getWiFiInfo()
         }
+    }
+
+    /// Layers 2-5: gateway, internet, DNS and HTTP
+    func checkConnectivity(_ status: inout NetworkStatus) {
+        let gateway = connectivityChecker.checkGateway()
+        status.gatewayReachable = gateway.reachable
+        status.gatewayIP = gateway.gatewayIP
+        status.gatewayLatency = gateway.latency
+
+        let internet = connectivityChecker.checkInternet()
+        status.internetReachable = internet.reachable
+        status.internetLatency = internet.latency
+        status.testedTargets = internet.testedTargets
+
+        let dns = connectivityChecker.checkDNS()
+        status.dnsWorking = dns.working
+        status.dnsLatency = dns.latency
+        status.testedDomains = dns.testedDomains
+
+        let http = connectivityChecker.checkHTTP()
+        status.httpWorking = http.httpWorking
+        status.captivePortalDetected = http.captivePortalDetected
+        status.captivePortalURL = http.captivePortalURL
+    }
+
+    func checkChannels(_ status: inout NetworkStatus) {
+        let channels = wifiAnalyzer.analyzeChannels()
+        status.neighboringNetworks = channels.neighbors
+        status.channelAnalysis = channels.analysis2GHz
+        status.recommendedChannel = channels.recommended2GHz
+        status.channelAnalysis5GHz = channels.analysis5GHz
+        status.recommendedChannel5GHz = channels.recommended5GHz
     }
 }
