@@ -165,7 +165,9 @@ extension WiFiAnalyzer {
         case .mode11n: return "802.11n (Wi-Fi 4)"
         case .mode11ac: return "802.11ac (Wi-Fi 5)"
         case .mode11ax: return "802.11ax (Wi-Fi 6)"
+        #if compiler(>=6.2)  // Not in the SDKs of earlier Xcode versions
         case .mode11be: return "802.11be (Wi-Fi 7)"
+        #endif
         case .modeNone: return "None"
         @unknown default: return "Unknown"
         }
